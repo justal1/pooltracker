@@ -85,23 +85,45 @@ function updateMode() {
 
 // ------------------------------------------------------------------------------------------ camera / video
 async function startCamera() {
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { $('rawMsg').textContent = 'Camera access needs HTTPS (or localhost) and a supported browser.'; return; }
-  stopCamera();
+  const say = (m) => { $('rawMsg').textContent = m; };
+  if (!window.isSecureContext) { say('The camera only works on a secure (HTTPS) page. Open the https:// address, not http:// or a file.'); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    say(/FBAN|FBAV|Instagram|WhatsApp|Line\/|Snapchat|MicroMessenger|; wv\)/i.test(navigator.userAgent)
+      ? 'This in-app browser blocks the camera. Open the link in Safari or Chrome instead (menu, then "Open in browser").' : 'This browser does not support camera access.');
+    return;
+  }
+  stopCamera(); say('Starting the camera… allow access if your phone asks.');
+  const id = $('selCam').value;
+  const tries = [
+    id ? { audio: false, video: { deviceId: { exact: id }, width: { ideal: 1280 }, height: { ideal: 720 } } } : { audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } },
+    { audio: false, video: { facingMode: { ideal: 'environment' } } },
+    { audio: false, video: true },                       // some phones reject any constraint at all
+  ];
+  let lastErr = null;
+  for (const c of tries) {
+    try { S.stream = await navigator.mediaDevices.getUserMedia(c); lastErr = null; break; } catch (e) { lastErr = e; if (e.name === 'NotAllowedError' || e.name === 'SecurityError') break; }
+  }
+  if (!S.stream) {
+    const n = lastErr && lastErr.name;
+    say(n === 'NotAllowedError' || n === 'SecurityError' ? 'Camera permission was blocked. On iPhone: Settings, Safari, Camera, Allow (or the aA button, Website Settings). On Android: tap the lock icon by the address, Permissions, Camera.'
+      : n === 'NotFoundError' || n === 'OverconstrainedError' ? 'No usable camera was found.' : n === 'NotReadableError' ? 'The camera is busy: close other apps or tabs that are using it, then try again.'
+      : 'Could not open the camera: ' + (lastErr ? lastErr.message || n : 'unknown error'));
+    return;
+  }
   try {
-    const id = $('selCam').value;
-    const constraints = { audio: false, video: id ? { deviceId: { exact: id }, width: { ideal: 1280 }, height: { ideal: 720 } } : { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } };
-    S.stream = await navigator.mediaDevices.getUserMedia(constraints);
-    S.video.srcObject = S.stream; await S.video.play();
+    S.video.srcObject = S.stream;
+    // iOS can leave play() pending forever; don't let that freeze the button
+    await Promise.race([S.video.play(), new Promise((r) => setTimeout(r, 4000))]);
     const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
     const sel = $('selCam'); sel.innerHTML = '';
     devs.forEach((d, i) => { const o = document.createElement('option'); o.value = d.deviceId; o.textContent = d.label || `Camera ${i + 1}`; sel.appendChild(o); });
     const cur = S.stream.getVideoTracks()[0].getSettings().deviceId; if (cur) sel.value = cur;
     sel.classList.toggle('hide', devs.length < 2);
-    try { if ('wakeLock' in navigator) S.wake = await navigator.wakeLock.request('screen'); } catch (e) { /* ignore */ }
-    $('rawMsg').textContent = ''; S.nextGrab = 0; S.firstFrame = true;
-    $('btnCam').textContent = 'Stop camera';
-    setupZoom();
-  } catch (e) { $('rawMsg').textContent = 'Could not open the camera: ' + (e.message || e.name); }
+  } catch (e) { /* the picture still works without the device list */ }
+  try { if ('wakeLock' in navigator) S.wake = await navigator.wakeLock.request('screen'); } catch (e) { /* ignore */ }
+  say(''); S.nextGrab = 0; S.firstFrame = true;
+  $('btnCam').textContent = 'Stop camera';
+  try { setupZoom(); } catch (e) { /* zoom is optional */ }
 }
 // ------------------------------------------------------------------------------------------ zoom and wide-angle lens
 function setupZoom() {
@@ -843,4 +865,5 @@ if (new URLSearchParams(location.search).has('cliptest')) setTimeout(async () =>
   try { const out = await CLIP.save(performance.now() - 2500, performance.now()); document.title += out && out.blob ? ` | OK ${out.ext} ${out.blob.size} bytes` : ' | FAIL ' + (out && out.error); } catch (e) { document.title += ' | ERR ' + e.message; }
 }, 4000);
 requestAnimationFrame(loop);
+if (new URLSearchParams(location.search).has('autocam')) setTimeout(() => startCamera(), 300);   // dev/test hook (needs a fake device)
 if (introWanted()) playIntro();
