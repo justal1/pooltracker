@@ -146,3 +146,6 @@ header h1 { cursor: pointer; }
   .lensrow input[type=range] { width: 100%; }
 }
 @media (prefers-reduced-motion: reduce) { .in-t1, .in-go { animation: none; } }
+
+.cv.tap { cursor: pointer; }
+.cv.tap .msg { inset: 14px; color: #fff; font-size: clamp(16px, 4vw, 22px); font-weight: 700; background: rgba(46,125,91,.22); border: 2px dashed rgba(125,255,178,.55); border-radius: 14px; }

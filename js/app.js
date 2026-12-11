@@ -67,9 +67,10 @@ function setMode(m) {
   else {
     S.sim = null; S.cam = null; makePipe(); topSize(); S.img = null;
     rctx.clearRect(0, 0, raw.width, raw.height);
-    $('rawMsg').textContent = m === 'camera' ? 'Press “Start camera”' : 'Choose a video file';
+    $('rawMsg').textContent = m === 'camera' ? '▶  Tap here to start the camera' : 'Choose a video file';
     updateMode();
   }
+  syncTap();
 }
 
 function updateMode() {
@@ -124,6 +125,7 @@ async function startCamera() {
   say(''); S.nextGrab = 0; S.firstFrame = true;
   $('btnCam').textContent = 'Stop camera';
   try { setupZoom(); } catch (e) { /* zoom is optional */ }
+  syncTap();
 }
 // ------------------------------------------------------------------------------------------ zoom and wide-angle lens
 function setupZoom() {
@@ -160,10 +162,11 @@ function wireLens() {
   $('fishK').oninput = () => { S.fish.k = +$('fishK').value; S.firstFrame = true; };
 }
 
+function syncTap() { const cv = $('raw').parentElement; cv.classList.toggle('tap', S.mode === 'camera' && !S.stream); }
 function stopCamera() {
   if (S.stream) { S.stream.getTracks().forEach((t) => t.stop()); S.stream = null; }
   if (S.wake) { try { S.wake.release(); } catch (e) { /* ignore */ } S.wake = null; }
-  S.video.srcObject = null; $('btnCam').textContent = 'Start camera';
+  S.video.srcObject = null; $('btnCam').textContent = 'Start camera'; syncTap();
 }
 
 function loadVideo(file) {
@@ -796,6 +799,7 @@ function wire() {
   $('rngNoise').oninput = () => { if (S.cam) S.cam.noise = +$('rngNoise').value; };
   $('rngShadow').oninput = () => { if (S.cam) S.cam.shadow = +$('rngShadow').value; };
   $('btnCam').onclick = () => (S.stream ? stopCamera() : startCamera());
+  $('raw').parentElement.addEventListener('click', () => { if (S.mode === 'camera' && !S.stream) startCamera(); });   // tapping the empty camera view starts it too
   $('selCam').onchange = startCamera;
   wireLens();
   $('logo').onclick = () => playIntro();
