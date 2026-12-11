@@ -1,0 +1,204 @@
+// Glue: frame -> calibration/warp -> detection -> tracker -> rules. Used by the app and by the tests.
+import { TableVision } from './vision.js';
+import { Tracker } from './tracker.js';
+import { Game } from './rules.js';
+import { TABLES } from './sim.js';
+import { AimTracker } from './aim.js';
+import { completeRack } from './rack.js';
+import { BALL_R } from './ballset.js';
+
+export class Pipeline {
+  constructor(tableName = '9ft', opts = {}) {
+    this.opts = opts;
+    this.setTable(tableName);
+    this.game = new Game(opts.names);
+    this.gameNo = 0; this.restartIdx = 0;
+    this.mode = 'match';     // 'match' = two-player 8-ball, 'practice' = solo, no rules
+    this.practice = { shots: 0, pots: 0, streak: 0, best: 0, scratches: 0, cleared: null };
+    this.drill = null;       // { ball, pocket, zone: {x, y, r} | null, attempts, made, zoneHits, last }
+    this.frameNo = 0;
+    this.aimTracker = new AimTracker();
+    this.aimInfo = null;
+    this.results = [];      // rules outcomes
+    this.log = [];          // human-readable events
+    this.pendingRack = false;
+    this.lastDets = []; this.unknown = [];
+    this.stats = { shots: 0, pots: 0, fouls: 0, maxSpeed: 0, hits: 0 };
+  }
+
+  setTable(name) {
+    const { L, W } = TABLES[name];
+    this.tableName = name; this.L = L; this.W = W;
+    this.vision = new TableVision(L, W, this.opts.vision || {});
+    this.tracker = new Tracker(L, W, this.opts.tracker || {});
+    this.calibrated = false; this.started = false;
+  }
+
+  /** Change the working resolution of the top-down warp (smaller = faster on phones). */
+  setQuality(warpW) {
+    this.opts.vision = { ...(this.opts.vision || {}), warpW };
+    const quad = this.vision.quad, cushion = this.vision.cushion;
+    this.vision = new TableVision(this.L, this.W, { ...this.opts.vision, cushion });
+    if (quad) this.vision.setQuad(quad);
+    this.started = false;
+  }
+
+  /** Find the table in the frame and set up warping + cloth reference. */
+  calibrate(img, quad = null) {
+    let info = null;
+    if (!quad) {
+      info = this.vision.autoDetect(img);
+      if (!info) return null;
+      quad = info.quad;
+    }
+    this.vision.setQuad(quad);
+    this.vision.warp(img);
+    this.vision.updateCloth();
+    this.calibrated = true;
+    return info || { quad, confidence: 1 };
+  }
+
+  /** (Re)initialise identities from the current frame, e.g. a freshly racked table. */
+  start(img, t) {
+    this.vision.warp(img);
+    this.vision.updateCloth();
+    let dets = this.vision.detect();
+    const rk = completeRack(dets, this.vision, BALL_R); dets = rk.dets; this.rackFit = rk.fit;
+    const ids = this.tracker.init(dets, t, rk.fit && rk.fit.matched >= 12 ? rk.centre : -1); this.startCount = ids.length;
+    this.game.reset();
+    this.results = []; this.log = [];
+    this.practice = { shots: 0, pots: 0, streak: 0, best: 0, scratches: 0, cleared: null };
+    if (this.drill) { this.drill.attempts = 0; this.drill.made = 0; this.drill.zoneHits = 0; this.drill.last = null; }
+    this.stats = { shots: 0, pots: 0, fouls: 0, maxSpeed: 0, hits: 0 };
+    this.started = true; this.pendingRack = false; this.lastDets = dets;
+    this.addLog(t, `Tracking started: ${ids.length} balls identified`);
+    return { dets, ids };
+  }
+
+  /** Start a drill: pot `ball` in `pocket` (0-5), optionally leaving the cue ball inside zone {x,y,r}. Needs the balls to be tracked. */
+  setDrill(spec) {
+    if (!spec) { this.drill = null; return null; }
+    const T = this.tracker.tracks, cue = T[0], b = T[spec.ball];
+    if (!b || b.status !== 'active' || cue.status !== 'active') return null;
+    const pos = () => ({ cue: [cue.x, cue.y], ball: [b.x, b.y] });
+    this.drill = { ball: spec.ball, pocket: spec.pocket, zone: spec.zone || null, attempts: 0, made: 0, zoneHits: 0, both: 0, streak: 0, last: null, hist: [], home: pos(), setup: pos() };
+    this.mode = 'practice';
+    return this.drill;
+  }
+  drillGeom(d) {
+    const [cx, cy] = d.setup.cue, [bx, by] = d.setup.ball, [px, py] = this.tracker.pockets[d.pocket];
+    const a1 = Math.atan2(by - cy, bx - cx), a2 = Math.atan2(py - by, px - bx);
+    const cut = Math.abs(((a2 - a1 + Math.PI * 3) % (Math.PI * 2)) - Math.PI) * 180 / Math.PI;
+    return { cut: Math.round(cut), cueDist: Math.hypot(bx - cx, by - cy), potDist: Math.hypot(px - bx, py - by) };
+  }
+
+  /** Solo practice: no turns, no fouls. Counts pots and streaks, and scores a called drill if one is set. */
+  practiceShot(rec, t) {
+    const st = this.practice, pots = rec.pots.filter((i) => i !== 0), scratch = rec.pots.includes(0);
+    st.shots++; st.pots += pots.length;
+    if (pots.length && !scratch) { st.streak++; st.best = Math.max(st.best, st.streak); } else st.streak = 0;
+    if (scratch) st.scratches++;
+    let msg = pots.length ? `Potted ${pots.join(', ')}${scratch ? ' (cue ball scratched)' : ''}` : scratch ? 'Cue ball scratched' : rec.firstContact == null ? 'Missed everything' : `Hit ${rec.firstContact}, nothing dropped`;
+    const d = this.drill; let attempt = null;
+    if (d) {
+      d.attempts++;
+      const potted = rec.pots.includes(d.ball) && (d.pocket == null || rec.potPockets[d.ball] === d.pocket);
+      if (potted) d.made++;
+      let inZone = null;
+      if (d.zone) { const cue = this.tracker.tracks[0]; inZone = cue.status === 'active' && Math.hypot(cue.x - d.zone.x, cue.y - d.zone.y) <= d.zone.r; if (inZone) d.zoneHits++; }
+      if (potted && inZone !== false) { d.both++; d.streak++; } else d.streak = 0;
+      d.last = { potted, inZone };
+      attempt = { ...this.drillGeom(d), potted, inZone, t: Date.now() };
+      d.hist.push(attempt); if (d.hist.length > 60) d.hist.shift();
+      msg += ` · drill: ${potted ? 'ball potted' : 'ball not potted'}${inZone === null ? '' : inZone ? ', cue ball in the zone' : ', cue ball missed the zone'}`;
+    }
+    const left = this.tracker.tracks.filter((x) => x.id > 0 && x.status === 'active').length;
+    let cleared = false;
+    if (left === 0 && this.tracker.tracks.some((x) => x.id > 0)) { st.cleared = st.shots; cleared = true; msg += ` · table cleared in ${st.shots} shots`; this.pendingRack = true; }
+    return { shooter: 0, foul: scratch, reasons: scratch ? ['Cue ball potted'] : [], continues: pots.length > 0, ballInHand: scratch, rerack: false, gameOver: cleared, winner: null, message: msg, pots: rec.pots.slice(), drillAttempt: attempt };
+  }
+
+  /** Count the moved ball(s) as a foul by the player at the table. */
+  foulDisturbed(t = this.tracker.t) {
+    if (this.mode === 'practice' || !this.tracker.disturbed.length) return null;
+    const ids = this.tracker.disturbed.map((d) => (d.id === 0 ? 'cue ball' : 'ball ' + d.id)).join(', ');
+    const res = this.game.manualFoul(`${ids} moved`);
+    const rec = { isBreak: false, firstContact: null, pots: [], potPockets: {}, railAfterContact: false, railBalls: [], events: [], maxSpeed: 0, duration: 0, manual: true };
+    this.results.push({ rec, res }); this.stats.fouls++;
+    this.addLog(t, res.message, 'foul');
+    this.tracker.disturbed = [];
+    return res;
+  }
+
+  addLog(t, text, kind = 'info') { this.log.push({ t, text, kind }); if (this.log.length > 400) this.log.shift(); }
+
+  process(img, t) {
+    this.frameNo++;
+    const v = this.vision;
+    v.warp(img);
+    if (this.frameNo % 150 === 0 && !this.tracker.anyMoving()) v.updateCloth();
+    const dets = v.detect();
+    this.lastDets = dets;
+    const events = this.tracker.update(dets, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
+    // balls seen but not (yet) claimed by any track. Hands and fingers flicker and move; a real ball sits still, so only report
+    // an unidentified ball once it has stayed put for ~0.3 s
+    {
+      const R = this.tracker.r, prev = this._unk || [], next = [];
+      for (const d of dets) {
+        if (this.tracker.tracks.some((tr) => tr.status === 'active' && tr.missing === 0 && Math.hypot(tr.x - d.x, tr.y - d.y) < 1.3 * R)) continue;
+        const p = prev.find((q) => Math.hypot(q.x - d.x, q.y - d.y) < 0.7 * R);
+        next.push({ x: d.x, y: d.y, n: p ? p.n + 1 : 1 });
+      }
+      // the count of balls only goes down: an unidentified ball can only be one of the balls we expect but cannot currently see
+      const T = this.tracker.tracks, expected = (this.startCount || 0) - T.filter((tr) => tr.status === 'pocketed').length;
+      const visible = T.filter((tr) => tr.status === 'active' && tr.missing === 0).length;
+      this._unk = next; this.unknown = next.filter((q) => q.n >= 9).sort((a, b) => b.n - a.n).slice(0, Math.max(0, expected - visible) + 3);   // loose cap: a few spare, so an obvious ball is never left unmarked
+    }
+    // where is the player aiming? only meaningful while the cue ball sits still and is visible
+    const cue = this.tracker.tracks[0];
+    this.aimInfo = this.aimTracker.update(v, cue.status === 'active' && cue.missing === 0 && cue.rest && !this.tracker.shot ? { x: cue.x, y: cue.y } : null);
+    if (this.drill && !this.tracker.shot && (this.tracker.stillFrames || 0) >= 10) {
+      const T = this.tracker.tracks, c = T[0], b = T[this.drill.ball];
+      if (c.status === 'active' && b.status === 'active' && !c.missing && !b.missing) this.drill.setup = { cue: [c.x, c.y], ball: [b.x, b.y] };
+    }
+    if (this.aimInfo) this.lastAim = { angle: this.aimInfo.angle, t };
+    const out = { dets, events, results: [] };
+    for (const e of events) {
+      if (e.type === 'hit') { this.stats.hits++; }
+      if (e.type === 'pot') { this.stats.pots++; this.addLog(e.t, `Ball ${e.id === 0 ? '(cue)' : e.id} potted, pocket ${e.pocket}`, 'pot'); }
+      if (e.type === 'idfix') this.addLog(e.t, `Corrected ball identities: ${e.ids.map((i) => (i === 0 ? 'cue' : i)).join(', ')}`, 'info');
+      if (e.type === 'disturbed') {
+        const handOk = e.id === 0 && (this.mode === 'practice' || this.game.ballInHand || this.tracker.breakPending);
+        if (this.mode === 'practice') { this.tracker.disturbed = []; }
+        else if (handOk) { this.tracker.disturbed = this.tracker.disturbed.filter((d) => d.id !== 0); }
+        else this.addLog(e.t, `Ball ${e.id === 0 ? '(cue)' : e.id} moved ${(Math.hypot(e.to[0] - e.from[0], e.to[1] - e.from[1]) * 100).toFixed(0)} cm without a shot`, 'foul');
+        if (this.mode !== 'practice') this.stats.disturbed = (this.stats.disturbed || 0) + (handOk ? 0 : 1);
+      }
+      if (e.type === 'restored') this.addLog(e.t, `Ball ${e.id === 0 ? '(cue)' : e.id} put back`, 'info');
+      if (e.type === 'cueFix') this.addLog(e.t, `The struck ball is the cue ball (was tracking it as ${e.from}): identities swapped`, 'info');
+      if (e.type === 'placed') this.addLog(e.t, `Ball ${e.id === 0 ? '(cue)' : e.id} placed on table`, 'info');
+      if (e.type === 'shotEnd') {
+        if (this.lastAim && this.lastAim.t >= e.t - e.rec.duration - 2) e.rec.aim = this.lastAim.angle;
+        const res = this.mode === 'practice' ? this.practiceShot(e.rec, e.t) : this.game.evaluate(e.rec);
+        this.results.push({ rec: e.rec, res });
+        out.results.push({ rec: e.rec, res });
+        this.stats.shots++; if (res.foul) this.stats.fouls++;
+        this.stats.maxSpeed = Math.max(this.stats.maxSpeed, e.rec.maxSpeed || 0);
+        this.addLog(e.t, res.message + (res.foul ? '' : ''), res.foul ? 'foul' : res.gameOver ? 'win' : 'shot');
+        if (res.rerack || res.gameOver) this.pendingRack = true;
+      }
+    }
+    // auto-restart when a new rack appears after a finished game
+    if (this.pendingRack && !this.tracker.shot && dets.length >= 15) {
+      const inRack = dets.filter((d) => d.x > 0.62 * this.L && Math.abs(d.y - this.W / 2) < 0.22).length;
+      if (inRack >= 14) {
+        const rk2 = completeRack(dets, this.vision, BALL_R);
+        const ids = this.tracker.init(rk2.dets, t, rk2.fit && rk2.fit.matched >= 12 ? rk2.centre : -1); this.startCount = ids.length; this.game.reset(); this.pendingRack = false; this.gameNo++; this.restartIdx = this.results.length;
+        this.stats.shots = 0;
+        this.addLog(t, `New rack detected (${ids.length} balls); new game`, 'info');
+        out.restarted = true;
+      }
+    }
+    return out;
+  }
+}
