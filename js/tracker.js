@@ -16,6 +16,8 @@ const learn = (tr, f) => {                    // each ball remembers how it actu
   let dh = f.hue - a.hue; if (dh > 180) dh -= 360; if (dh < -180) dh += 360; if (Math.min(a.chroma, f.chroma) > 0.15) a.hue = (a.hue + k * dh + 360) % 360;
 };
 /** Appearance match 0..1 for this track against this detection: the better of "looks like the textbook ball" and "looks like itself a moment ago". */
+/** A clearly coloured (cream) cue ball cannot be a ball of a far-off hue, however well the positions line up: at a collision the two merge and the cue's track would grab the object ball. Cue only: on a full rack, motion blur shifts hues enough to veto real matches. */
+const colourClash = (tr, d) => !!(tr.id === 0 && tr.app && d.feat && Math.min(tr.app.chroma, d.feat.chroma) > 0.25 && hueDist(tr.app.hue, d.feat.hue) > 60);
 const sim = (tr, d) => Math.max(d.scores[tr.id], tr.app ? Math.exp(-featDist(tr.app, d.feat) / 0.22) : 0);
 
 const REST_EPS = 0.0022;      // ~0.7 px: below this a resting ball is considered unmoved
@@ -95,6 +97,24 @@ export class Tracker {
       const c2 = freeIds.map((id) => freeD.map((j) => -Math.log(Math.max(dets[j].scores[id], 1e-4))));
       const a2 = hungarian(c2, freeIds.length, freeD.length);
       freeIds.forEach((id, i) => { if (a2[i] >= 0) take(id, dets[freeD[a2[i]]], 0.05); });
+    } else if (freeIds.length && freeD.length && freeD.length < freeIds.length) {
+      // the cue ball always exists: if it has not been found, it is the leftover ball that shows clearly the most white
+      // compared with the others (a cream cue ball is too yellow for the plain white template)
+      if (freeIds.includes(0)) {
+        let bj = -1, bv = 0.12; for (const j of freeD) { const f = dets[j].feat; if (!f) continue; const v = f.white - 0.5 * f.dark; if (v > bv && freeD.every((o) => o === j || !dets[o].feat || dets[o].feat.white < f.white - 0.08)) { bv = v; bj = j; } }
+        if (bj >= 0) { take(0, dets[bj], 0.3); this.cuePinned = bj; freeD.splice(freeD.indexOf(bj), 1); freeIds.splice(freeIds.indexOf(0), 1); }
+      }
+      if (freeD.length && freeIds.length) {
+      // fewer balls than names left (a partial set, or the cue ball is not on the table): a ball whose colour clearly points at
+      // one of the missing names (even a weak match, e.g. a yellowish green ball on green cloth) gets that name
+      const c2 = freeD.map((j) => freeIds.map((id) => -Math.log(Math.max(dets[j].scores[id], 1e-4))));
+      const a2 = hungarian(c2, freeD.length, freeIds.length);
+      freeD.forEach((j, i) => {
+        const id = a2[i] >= 0 ? freeIds[a2[i]] : -1; if (id < 0) return;
+        const sc = dets[j].scores; let best = 0; for (const o of freeIds) if (sc[o] > best) best = sc[o];
+        if (sc[id] >= 0.02 && sc[id] >= best * 0.999) take(id, dets[j], 0.05);
+      });
+      }
     }
     this.t = t; this.started = true;
     return out;
@@ -115,7 +135,7 @@ export class Tracker {
     const cost = act.map((tr) => dets.map((d) => {
       const px = tr.x + tr.svx * dt * (tr.rest ? 0 : 1), py = tr.y + tr.svy * dt * (tr.rest ? 0 : 1);
       const dist = Math.hypot(d.x - px, d.y - py), gate = this.gate(tr, dt);
-      if (dist > gate) return BIG;
+      if (dist > gate || colourClash(tr, d)) return BIG;
       return dist / gate + 2.5 * (-Math.log(Math.max(sim(tr, d), 0.03)) / 3.5);
     }));
     const asg = hungarian(cost, act.length, dets.length);
@@ -133,7 +153,7 @@ export class Tracker {
       const GATE = 0.55;
       const c2 = leftT.map((tr) => leftD.map((j) => {
         const d = dets[j], dist = Math.hypot(d.x - tr.x, d.y - tr.y), sc = sim(tr, d);
-        if (dist > GATE || sc < 0.25) return BIG;
+        if (dist > GATE || sc < 0.25 || colourClash(tr, d)) return BIG;
         return 0.6 * dist / GATE + 2 * (-Math.log(Math.max(sc, 0.03)) / 3.5);
       }));
       const a2 = hungarian(c2, leftT.length, leftD.length);

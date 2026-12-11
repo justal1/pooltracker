@@ -1,6 +1,6 @@
 // Offline cache so the app keeps working in a pool hall with bad Wi-Fi. Network first, cache as fallback.
-const CACHE = 'pocketbilliards-v2';
-const FILES = ['./', 'index.html', 'css/style.css', 'icon.svg', 'manifest.json', 'js/aim.js', 'js/app.js', 'js/badges.js', 'js/ballset.js', 'js/clips.js', 'js/cvdetect.js', 'js/cvload.js', 'js/geometry.js', 'js/intro.js', 'js/lens.js', 'js/pipeline.js', 'js/predict.js', 'js/profiles.js', 'js/profileview.js', 'js/rack.js', 'js/render.js', 'js/rules.js', 'js/shotstore.js', 'js/shotview.js', 'js/sim.js', 'js/tracker.js', 'js/vision.js'];
+const CACHE = 'pocketbilliards-v3';
+const FILES = ['./', 'index.html', 'css/style.css', 'icon.svg', 'manifest.json', 'js/aim.js', 'js/app.js', 'js/model.js', 'js/badges.js', 'js/ballset.js', 'js/clips.js', 'js/cvdetect.js', 'js/cvload.js', 'js/geometry.js', 'js/intro.js', 'js/lens.js', 'js/pipeline.js', 'js/predict.js', 'js/profiles.js', 'js/profileview.js', 'js/rack.js', 'js/render.js', 'js/rules.js', 'js/shotstore.js', 'js/shotview.js', 'js/sim.js', 'js/tracker.js', 'js/vision.js'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())); });
 self.addEventListener('fetch', (e) => {

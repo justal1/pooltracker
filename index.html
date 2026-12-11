@@ -46,13 +46,14 @@
       <div class="pad">
         <div class="controls" id="ctlCommon">
           <button class="btn pri" id="btnStart" title="Identify every ball by colour and start a new game">Start / re-rack</button>
-          <label>Table <select id="selTable"><option value="9ft">9 ft</option><option value="8ft">8 ft</option><option value="7ft">7 ft</option><option value="6ft">6 ft</option></select></label>
+          <label>Table <select id="selTable"><option value="9ft">9 ft</option><option value="8ft">8 ft</option><option value="7ft" selected>7 ft</option><option value="6ft">6 ft</option></select></label>
           <label>Quality <select id="selQuality"><option value="560">Fast (phones)</option><option value="680">Balanced</option><option value="800" selected>Full</option></select></label>
           <label title="Width of the cushion top between the cloth edge and the nose line, used by auto-detect">Cushion <input type="number" id="numCushion" value="50" min="0" max="120" step="1" style="width:64px"> mm</label>
         </div>
         <div class="controls" style="margin-top:8px">
           <label><input type="checkbox" id="ovTrails" checked> Shot trails</label>
           <label><input type="checkbox" id="ovVel"> Velocity</label>
+          <label><input type="checkbox" id="ovFc" checked> Predicted paths</label>
           <label><input type="checkbox" id="ovDets"> Detections</label>
           <label class="simonly"><input type="checkbox" id="ovTruth"> Show truth</label>
         </div>

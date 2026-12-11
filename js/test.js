@@ -86,6 +86,7 @@ async function integration() {
   }
   const cam = new SimCamera(sim, { noise: P('noise', 2.6), shadow: P('shadow', 0.22), rotDeg: P('rot', 2.3) });
   const pipe = new Pipeline(table, { vision: q.has('warp') ? { warpW: P('warp', 800) } : {} });
+  if (q.has('drop')) pipe.dropRate = P('drop', 0.1);
   const dt = 1 / 30, r = sim.world.r;
 
   let img = cam.render();
@@ -166,6 +167,17 @@ async function integration() {
       const k = hid ? M.recallOccl : moving ? M.recallMove : M.recallRest;
       k[1]++; if (ut.has(i)) { k[0]++; (moving ? M.errMove : M.errRest).push(matchT.get(i) * 1000); }
     });
+    // what is DRAWN: the old display (every active track) versus the table model, scored against the truth
+    { const mm = new Map(pipe.model.view().map((b) => [b.id, b]));
+      truth.forEach((b) => {
+        const moving = Math.hypot(b.vx, b.vy) > 0.02, key = sim.occludes(b.x, b.y, r * 0.45) ? 'occl' : moving ? 'move' : 'rest';
+        const tr = pipe.tracker.tracks[b.id], mb = mm.get(b.id);
+        const slot = (M.disp ||= { old: { rest: [0, 0], move: [0, 0], occl: [0, 0] }, mod: { rest: [0, 0], move: [0, 0], occl: [0, 0] }, errOld: [], errMod: [], phantom: 0, shownFrames: 0 });
+        slot.old[key][1]++; slot.mod[key][1]++;
+        if (tr.status === 'active' && tr.missing === 0 && Math.hypot(tr.x - b.x, tr.y - b.y) < r) { slot.old[key][0]++; if (key === 'rest') slot.errOld.push(Math.hypot(tr.x - b.x, tr.y - b.y) * 1000); }
+        if (mb) { const e = Math.hypot(mb.x - b.x, mb.y - b.y); if (e < r) { slot.mod[key][0]++; if (key === 'rest') slot.errMod.push(e * 1000); } }
+      });
+      const slot = M.disp; if (slot) { slot.phantom += [...mm.values()].filter((b) => sim.world.balls[b.id].pocketed).length; slot.shownFrames++; } }
     M.extra += dets.length - ud.size;
     if (sim.state === 'aim' || sim.state === 'stroke') { M.aimFrames++; const ai = pipe.aimInfo; if (ai) { M.aimDet++; let e = Math.abs(((ai.angle - sim.stick.angle + Math.PI * 3) % (Math.PI * 2)) - Math.PI) * 180 / Math.PI; M.aimErr.push(e); if (e > 20 && q.has('aimbug') && M.aimBug.length < 14) M.aimBug.push(`t=${t.toFixed(2)} state=${sim.state} est=${(ai.angle*180/Math.PI).toFixed(0)} truth=${(sim.stick.angle*180/Math.PI).toFixed(0)} conf=${ai.conf} tip=${(ai.tip*1000)|0}mm cue=(${(sim.world.balls[0].x*1000)|0},${(sim.world.balls[0].y*1000)|0}) lean=${sim.person.lean.toFixed(2)}`); } }
     dets.forEach((d, j) => { if (ud.has(j)) { M.votes.push(d.votes); M.bests.push(d.best); } });
@@ -193,6 +205,7 @@ async function integration() {
   say(`   hidden balls whose track kept the right place: ${pct(M.hiddenKept, M.hidden)}; hidden balls wrongly marked potted: ${M.hiddenLost}`);
   { const v = M.votes.slice().sort((a, b) => a - b), bs = M.bests.slice().sort((a, b) => a - b); say(`   hough votes of true balls: min ${v[0]|0} p1 ${v[Math.floor(v.length*0.01)]|0} p5 ${v[Math.floor(v.length*0.05)]|0} median ${v[v.length>>1]|0}; class score min ${bs[0].toFixed(2)} p1 ${bs[Math.floor(bs.length*0.01)].toFixed(2)} p5 ${bs[Math.floor(bs.length*0.05)].toFixed(2)}`); }
   say(`   spurious detections ${(M.extra / M.frames).toFixed(3)} per frame`);
+  if (M.disp) { const D = M.disp, p = (k) => pct(k[0], k[1]); say('-- what is drawn: old (solid only while the track is currently seen) vs table model, ball shown at the right place'); say(`   at rest   old ${p(D.old.rest)}   model ${p(D.mod.rest)}`); say(`   moving    old ${p(D.old.move)}   model ${p(D.mod.move)}`); say(`   hidden    old ${p(D.old.occl)}   model ${p(D.mod.occl)}`); say(`   rest position error mm: old ${stats(D.errOld)} | model ${stats(D.errMod)}`); say(`   potted balls still drawn by the model: ${D.phantom} ball-frames (${(D.phantom / D.shownFrames).toFixed(3)} per frame)`); }
   say(`   position error mm, rest:   ${stats(M.errRest)}`);
   say(`   position error mm, moving: ${stats(M.errMove)}`);
   say(`   track identity correct: rest ${pct(M.idRest[0], M.idRest[1])}, moving ${pct(M.idMove[0], M.idMove[1])}`);

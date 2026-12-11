@@ -22,7 +22,7 @@ const TW = 1000;                   // table length in top-canvas px
 
 const S = {
   mode: 'sim', paused: false, speed: 1, view: 'twin',
-  table: '9ft', quality: 800,
+  table: '7ft', quality: 800,
   sim: null, cam: null, pipe: null,
   img: null, simT: 0, acc: 0, last: performance.now(),
   video: $('vid'), stream: null, flip: false,
@@ -502,15 +502,31 @@ function drawTop() {
   drawDrill(c, r);
   const pred = S.drillSetup ? null : getPrediction(performance.now());
   if (pred) drawPrediction(c, pred, s, r);
-  // balls (twin view draws synthetic balls; other views only mark identities)
-  for (const t of tr.tracks) {
-    if (t.status !== 'active') continue;
-    const [x, y] = toTop(t.x, t.y), ghost = t.missing > 0;
-    if (S.view === 'twin') ballDisc(c, x, y, r, t.id, ghost ? 0.38 : 1);
-    else { c.fillStyle = 'rgba(0,0,0,.55)'; c.beginPath(); c.arc(x, y - r * 1.5, r * 0.7, 0, 7); c.fill(); c.fillStyle = '#fff'; c.font = `bold ${Math.round(r * 0.9)}px system-ui`; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(t.id === 0 ? 'Q' : t.id, x, y - r * 1.5 + 1); }
-    if (ghost) { c.setLineDash([4, 4]); c.strokeStyle = 'rgba(255,255,255,.55)'; c.lineWidth = 1.5; c.beginPath(); c.arc(x, y, r * 1.05, 0, 7); c.stroke(); c.setLineDash([]); if (t.missing > 5) { c.fillStyle = '#fff'; c.font = `bold ${Math.round(r)}px system-ui`; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText('?', x, y); } }
-    if (showVel && !t.rest && !ghost) { const k = 0.15; c.strokeStyle = '#ffd36b'; c.lineWidth = 2.5; c.beginPath(); c.moveTo(x, y); c.lineTo(x + t.svx * k * s, y + t.svy * k * s); c.stroke(); }
+  // balls come from the table MODEL (what we believe), never straight from this frame's detections, so nothing blinks
+  const mdl = pipe.model;
+  for (const bl of mdl.view()) {
+    const [x, y] = toTop(bl.x, bl.y), unsure = bl.unsure;
+    if (S.view === 'twin') ballDisc(c, x, y, r, bl.id, unsure ? 0.45 : 1);
+    else { c.fillStyle = 'rgba(0,0,0,.55)'; c.beginPath(); c.arc(x, y - r * 1.5, r * 0.7, 0, 7); c.fill(); c.fillStyle = '#fff'; c.font = `bold ${Math.round(r * 0.9)}px system-ui`; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(bl.id === 0 ? 'Q' : bl.id, x, y - r * 1.5 + 1); }
+    if (unsure) { c.setLineDash([4, 4]); c.strokeStyle = 'rgba(255,255,255,.55)'; c.lineWidth = 1.5; c.beginPath(); c.arc(x, y, r * 1.05, 0, 7); c.stroke(); c.setLineDash([]); if (bl.missT > 3) { c.fillStyle = '#fff'; c.font = `bold ${Math.round(r)}px system-ui`; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText('?', x, y); } }
+    if (showVel && bl.mode === 'moving' && !unsure) { const k = 0.15; c.strokeStyle = '#ffd36b'; c.lineWidth = 2.5; c.beginPath(); c.moveTo(x, y); c.lineTo(x + bl.vx * k * s, y + bl.vy * k * s); c.stroke(); }
   }
+  // where the moving balls are going: the physics run forward from the model, drawn as dashed straight legs ending in a ring
+  if ($('ovFc').checked && mdl.anyMoving()) {
+    if (S.fcFrame !== mdl.frame && (!S.fc || mdl.frame - (S.fcFrame || 0) >= 3)) { S.fc = mdl.forecast(4); S.fcFrame = mdl.frame; }
+    const fc = S.fc;
+    if (fc) {
+      c.save(); c.lineWidth = 2; c.setLineDash([3, 5]); c.lineCap = 'round';
+      for (const id in fc.paths) {
+        const pts = fc.paths[id]; if (pts.length < 2) continue;
+        c.strokeStyle = id === '0' ? 'rgba(255,255,255,.7)' : ballCss(+id); c.globalAlpha = 0.75; c.beginPath();
+        pts.forEach((p, i) => { const [px, py] = toTop(p[0], p[1]); i ? c.lineTo(px, py) : c.moveTo(px, py); }); c.stroke();
+        const e = pts[pts.length - 1], [ex, ey] = toTop(e[0], e[1]); c.setLineDash([]); c.globalAlpha = 0.9; c.beginPath(); c.arc(ex, ey, r * 0.95, 0, 7); c.stroke(); c.setLineDash([3, 5]);
+      }
+      c.restore();
+      for (const pt of fc.pots) { const bl = mdl.balls[pt.id]; if (!bl) continue; c.fillStyle = '#7dffb2'; c.font = `bold ${Math.round(r * 1.1)}px system-ui`; c.textAlign = 'center'; c.textBaseline = 'middle'; const p0 = fc.paths[pt.id]; const e = p0 && p0[p0.length - 1]; if (e) { const [ex, ey] = toTop(e[0], e[1]); c.fillText('POT?', ex, ey - r * 1.8); } }
+    }
+  } else S.fc = null;
   // a ball the detector can see but that no track has claimed yet: still show it, as a plain ball marked "?"
   if (pipe.started) for (const d of pipe.unknown) {
     const [x, y] = toTop(d.x, d.y);
@@ -848,6 +864,7 @@ setupSim();
   // the camera page is the front door; ?mode=sim (or any of the simulator test hooks) keeps the simulator
   const q = new URLSearchParams(location.search), m = q.get('mode'), hooks = ['ff', 'nudge', 'profiles', 'cliptest', 'drill', 'hold'].some((k) => q.has(k));
   if (m === 'camera' || m === 'video') setMode(m); else if (!m && !hooks) setMode('camera');
+  else document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.mode === 'sim'));   // staying on the simulator: highlight its tab
 }
 if ('serviceWorker' in navigator && location.protocol.startsWith('http') && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') navigator.serviceWorker.register('sw.js').catch(() => {});
 window.__pool = S; // for debugging and tests

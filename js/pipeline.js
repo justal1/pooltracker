@@ -5,6 +5,7 @@ import { Game } from './rules.js';
 import { TABLES } from './sim.js';
 import { AimTracker } from './aim.js';
 import { completeRack } from './rack.js';
+import { TableModel } from './model.js';
 import { BALL_R } from './ballset.js';
 
 export class Pipeline {
@@ -31,6 +32,7 @@ export class Pipeline {
     this.tableName = name; this.L = L; this.W = W;
     this.vision = new TableVision(L, W, this.opts.vision || {});
     this.tracker = new Tracker(L, W, this.opts.tracker || {});
+    this.model = new TableModel(L, W);
     this.calibrated = false; this.started = false;
   }
 
@@ -64,7 +66,7 @@ export class Pipeline {
     this.vision.updateCloth();
     let dets = this.vision.detect();
     const rk = completeRack(dets, this.vision, BALL_R); dets = rk.dets; this.rackFit = rk.fit;
-    const ids = this.tracker.init(dets, t, rk.fit && rk.fit.matched >= 12 ? rk.centre : -1); this.startCount = ids.length;
+    const ids = this.tracker.init(dets, t, rk.fit && rk.fit.matched >= 12 ? rk.centre : -1); this.startCount = ids.length; this.model.reset();
     this.game.reset();
     this.results = []; this.log = [];
     this.practice = { shots: 0, pots: 0, streak: 0, best: 0, scratches: 0, cleared: null };
@@ -137,9 +139,11 @@ export class Pipeline {
     const v = this.vision;
     v.warp(img);
     if (this.frameNo % 150 === 0 && !this.tracker.anyMoving()) v.updateCloth();
-    const dets = v.detect();
+    let dets = v.detect();
+    if (this.dropRate) dets = dets.filter(() => Math.random() >= this.dropRate);     // stress test: pretend the camera misses some balls each frame
     this.lastDets = dets;
     const events = this.tracker.update(dets, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
+    this.model.update(this.tracker, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
     // balls seen but not (yet) claimed by any track. Hands and fingers flicker and move; a real ball sits still, so only report
     // an unidentified ball once it has stayed put for ~0.3 s
     {
@@ -193,7 +197,7 @@ export class Pipeline {
       const inRack = dets.filter((d) => d.x > 0.62 * this.L && Math.abs(d.y - this.W / 2) < 0.22).length;
       if (inRack >= 14) {
         const rk2 = completeRack(dets, this.vision, BALL_R);
-        const ids = this.tracker.init(rk2.dets, t, rk2.fit && rk2.fit.matched >= 12 ? rk2.centre : -1); this.startCount = ids.length; this.game.reset(); this.pendingRack = false; this.gameNo++; this.restartIdx = this.results.length;
+        const ids = this.tracker.init(rk2.dets, t, rk2.fit && rk2.fit.matched >= 12 ? rk2.centre : -1); this.startCount = ids.length; this.model.reset(); this.game.reset(); this.pendingRack = false; this.gameNo++; this.restartIdx = this.results.length;
         this.stats.shots = 0;
         this.addLog(t, `New rack detected (${ids.length} balls); new game`, 'info');
         out.restarted = true;
