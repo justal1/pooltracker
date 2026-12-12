@@ -359,6 +359,7 @@ export class TableVision {
     // a ball whose colour matches no textbook template is still a ball (odd sets, lamp colour): keep it, flag it weak, and let the
     // tracker identify it from how that ball looked earlier
     for (const d of out) d.weak = d.best < 0.08;
+    this.markIntrusions(out);
     // rails, cushions and pocket jaws look like "not cloth" and wood looks like skin, so the hand tests only apply away from the edges
     const inner = (d) => d.x > 0.12 && d.x < this.L - 0.12 && d.y > 0.12 && d.y < this.W - 0.12;
     // anything with skin right next to it is on a hand or wrist (watch, knuckle, glove), not a ball on the cloth
@@ -389,6 +390,41 @@ export class TableVision {
     if (this.requireColour === true) for (let i = out.length - 1; i >= 0; i--) if (out[i].weak) { this.rejected = (this.rejected || 0) + 1; out.splice(i, 1); }
     this.fat = fatKept; this.ne = ne;
     return out;
+  }
+
+  /** A ball is a small blob of non-cloth pixels; a hand, arm, glove or cue is a big one. For every detection, measure how much
+   *  extra non-cloth area its connected blob has beyond the balls inside it (a rack is just many balls, so no extra; a ball under a
+   *  hand sits in a huge blob). Only the playing surface counts, so the rails never add to it. d.intr is the extra in ball-areas;
+   *  d.hand is set when there is clearly more than a ball's worth of something else attached. */
+  markIntrusions(out) {
+    const { ww, wh, fg2, s, r } = this, n = ww * wh, ball = Math.PI * r * r;
+    const lab = this.lab || (this.lab = new Int32Array(n)); lab.fill(0);
+    const stack = this.stk || (this.stk = new Int32Array(n)), L = this.L, W = this.W, m = 0.02 * s;
+    const info = [null]; let next = 1;
+    const inner = (x, y) => x >= m && y >= m && x < L * s - m && y < W * s - m;
+    const labelAt = (d) => {
+      const cx = Math.round(d.px), cy = Math.round(d.py);
+      for (const [dx, dy] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1], [2, 0], [-2, 0], [0, 2], [0, -2]]) {
+        const x = cx + dx, y = cy + dy; if (x < 1 || y < 1 || x >= ww - 1 || y >= wh - 1) continue; const p = y * ww + x;
+        if (!fg2[p]) continue; if (lab[p]) return lab[p];
+        const id = next++; let sp = 0, area = 0; stack[sp++] = p; lab[p] = id;
+        while (sp) {
+          const q = stack[--sp], qx = q % ww, qy = (q / ww) | 0; if (inner(qx, qy)) area++;
+          if (qx > 0 && fg2[q - 1] && !lab[q - 1]) { lab[q - 1] = id; stack[sp++] = q - 1; }
+          if (qx < ww - 1 && fg2[q + 1] && !lab[q + 1]) { lab[q + 1] = id; stack[sp++] = q + 1; }
+          if (qy > 0 && fg2[q - ww] && !lab[q - ww]) { lab[q - ww] = id; stack[sp++] = q - ww; }
+          if (qy < wh - 1 && fg2[q + ww] && !lab[q + ww]) { lab[q + ww] = id; stack[sp++] = q + ww; }
+        }
+        info[id] = { area, n: 0 }; return id;
+      }
+      return 0;
+    };
+    for (const d of out) { d.lab = labelAt(d); if (d.lab) info[d.lab].n++; }
+    for (const d of out) {
+      if (!d.lab) { d.intr = 0; d.hand = false; continue; }
+      const c = info[d.lab], extra = c.area - c.n * ball * 1.45;     // each ball plus its shadow/rim is about 1.2-1.45 ball areas
+      d.intr = Math.max(0, extra / ball); d.hand = d.intr > 2.2;
+    }
   }
 
   /** Fraction of non-cloth (foreground) pixels in a disc at table coords (metres). Used to tell "hidden" from "potted". */

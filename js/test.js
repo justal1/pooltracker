@@ -1,7 +1,7 @@
 // Self-test: unit tests for rules/geometry, then a full simulator -> camera image -> vision -> tracker -> rules run
 // compared against the simulator's ground truth. Results are written into <pre id="out"> as text.
 import { Game, buildShotRecord } from './rules.js';
-import { hungarian, solveHomography, applyH } from './geometry.js';
+import { hungarian, solveHomography, applyH, mulberry32 } from './geometry.js';
 import { SimGame, TABLES } from './sim.js';
 import { SimCamera } from './render.js';
 import { Pipeline } from './pipeline.js';
@@ -178,6 +178,31 @@ async function integration() {
         if (mb) { const e = Math.hypot(mb.x - b.x, mb.y - b.y); if (e < r) { slot.mod[key][0]++; if (key === 'rest') slot.errMod.push(e * 1000); } }
       });
       const slot = M.disp; if (slot) { slot.phantom += [...mm.values()].filter((b) => sim.world.balls[b.id].pocketed).length; slot.shownFrames++; } }
+    // forecast quality: sample the model's forecast while balls move, then score it when the real balls have stopped
+    { const FQ = (M.fq ||= { pend: [], bins: { '<0.5s': [], '0.5-1s': [], '1-2s': [], '>2s': [], 'break': [] }, settles: 0, tp: 0, fp: 0, fn: 0, n: 0, wasMoving: false });
+      const moving = sim.world.moving();
+      if (moving && pipe.model.anyMoving() && M.frames % 6 === 0) {
+        const fc = pipe.model.forecast(6), en = pipe.model.ensemble(10, 6, mulberry32(M.frames));
+        if (fc) FQ.pend.push({ t, fc, en, start: pipe.model.balls.map((b) => [b.x, b.y, b.mode]), potted: new Set(sim.world.balls.filter((b) => b.pocketed).map((b) => b.id)) });
+      }
+      if (FQ.wasMoving && !moving && FQ.pend.length) {
+        for (const f of FQ.pend) {
+          const predicted = new Set(f.fc.pots.map((e) => e.id)), actual = new Set(sim.world.balls.filter((b) => b.pocketed && !f.potted.has(b.id)).map((b) => b.id));
+          for (const id of predicted) { if (actual.has(id)) FQ.tp++; else FQ.fp++; } for (const id of actual) if (!predicted.has(id)) FQ.fn++;
+          { const E = (FQ.en ||= { tp: 0, fp: 0, fn: 0, bins: { '<0.5s': [], '0.5-1s': [], '1-2s': [], '>2s': [], 'break': [] }, calib: [[0, 0], [0, 0], [0, 0], [0, 0]] }), pe = new Set(Object.keys(f.en.potProb).filter((k) => f.en.potProb[k] >= 0.5).map(Number));
+            for (const id of pe) { if (actual.has(id)) E.tp++; else E.fp++; } for (const id of actual) if (!pe.has(id)) E.fn++;
+            for (const k in f.en.potProb) { const pr = f.en.potProb[k], bk = Math.min(3, Math.floor(pr * 4)); if (pr > 0) { E.calib[bk][1]++; if (actual.has(+k)) E.calib[bk][0]++; } } }
+          const ahead = t - f.t, bin = FQ.settles === 0 ? 'break' : ahead < 0.5 ? '<0.5s' : ahead < 1 ? '0.5-1s' : ahead < 2 ? '1-2s' : '>2s';
+          for (const b of sim.world.balls) {
+            if (b.pocketed) continue; const st = f.start[b.id], pr = f.fc.rest[b.id]; if (!pr || st[2] === 'absent') continue;
+            const moved = Math.hypot(b.x - st[0], b.y - st[1]) > 0.02 || Math.hypot(pr[0] - st[0], pr[1] - st[1]) > 0.02; if (!moved) continue;
+            FQ.bins[bin].push(Math.hypot(b.x - pr[0], b.y - pr[1]) * 1000); FQ.n++;
+            { const md = f.en.mid[b.id]; if (md) FQ.en.bins[bin].push(Math.hypot(b.x - md[0], b.y - md[1]) * 1000); }
+          }
+        }
+        FQ.pend = []; FQ.settles++;
+      }
+      FQ.wasMoving = moving; }
     M.extra += dets.length - ud.size;
     if (sim.state === 'aim' || sim.state === 'stroke') { M.aimFrames++; const ai = pipe.aimInfo; if (ai) { M.aimDet++; let e = Math.abs(((ai.angle - sim.stick.angle + Math.PI * 3) % (Math.PI * 2)) - Math.PI) * 180 / Math.PI; M.aimErr.push(e); if (e > 20 && q.has('aimbug') && M.aimBug.length < 14) M.aimBug.push(`t=${t.toFixed(2)} state=${sim.state} est=${(ai.angle*180/Math.PI).toFixed(0)} truth=${(sim.stick.angle*180/Math.PI).toFixed(0)} conf=${ai.conf} tip=${(ai.tip*1000)|0}mm cue=(${(sim.world.balls[0].x*1000)|0},${(sim.world.balls[0].y*1000)|0}) lean=${sim.person.lean.toFixed(2)}`); } }
     dets.forEach((d, j) => { if (ud.has(j)) { M.votes.push(d.votes); M.bests.push(d.best); } });
@@ -206,6 +231,7 @@ async function integration() {
   { const v = M.votes.slice().sort((a, b) => a - b), bs = M.bests.slice().sort((a, b) => a - b); say(`   hough votes of true balls: min ${v[0]|0} p1 ${v[Math.floor(v.length*0.01)]|0} p5 ${v[Math.floor(v.length*0.05)]|0} median ${v[v.length>>1]|0}; class score min ${bs[0].toFixed(2)} p1 ${bs[Math.floor(bs.length*0.01)].toFixed(2)} p5 ${bs[Math.floor(bs.length*0.05)].toFixed(2)}`); }
   say(`   spurious detections ${(M.extra / M.frames).toFixed(3)} per frame`);
   if (M.disp) { const D = M.disp, p = (k) => pct(k[0], k[1]); say('-- what is drawn: old (solid only while the track is currently seen) vs table model, ball shown at the right place'); say(`   at rest   old ${p(D.old.rest)}   model ${p(D.mod.rest)}`); say(`   moving    old ${p(D.old.move)}   model ${p(D.mod.move)}`); say(`   hidden    old ${p(D.old.occl)}   model ${p(D.mod.occl)}`); say(`   rest position error mm: old ${stats(D.errOld)} | model ${stats(D.errMod)}`); say(`   potted balls still drawn by the model: ${D.phantom} ball-frames (${(D.phantom / D.shownFrames).toFixed(3)} per frame)`); }
+  if (M.fq && M.fq.n) { const F = M.fq; say('-- forecast: predicted resting spot of each moving ball vs where it really stopped (mm), by how far ahead the forecast looked'); for (const k of Object.keys(F.bins)) if (F.bins[k].length) say(`   ${k.padEnd(7)} ${stats(F.bins[k])}`); say(`   pots predicted (single run): right ${F.tp}, wrong ${F.fp}, missed ${F.fn}`); if (F.en) { for (const k of Object.keys(F.en.bins)) if (F.en.bins[k].length) say(`   ensemble ${k.padEnd(7)} ${stats(F.en.bins[k])}`); say(`   pots predicted (ensemble >=50%): right ${F.en.tp}, wrong ${F.en.fp}, missed ${F.en.fn}`); say(`   pot probability calibration (said 0-25/25-50/50-75/75-100% -> actually potted): ${F.en.calib.map((c) => c[1] ? Math.round(100 * c[0] / c[1]) + '% of ' + c[1] : '-').join(' | ')}`); } }
   say(`   position error mm, rest:   ${stats(M.errRest)}`);
   say(`   position error mm, moving: ${stats(M.errMove)}`);
   say(`   track identity correct: rest ${pct(M.idRest[0], M.idRest[1])}, moving ${pct(M.idMove[0], M.idMove[1])}`);

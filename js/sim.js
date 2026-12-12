@@ -10,6 +10,11 @@ export const TABLES = {
   '7ft': { L: 1.98, W: 0.99 },
   '6ft': { L: 1.83, W: 0.915 },
 };
+/** Rolling deceleration (m/s^2) at speed s: cloth friction plus a little speed-dependent drag. Shared so the model can coast the same way. */
+export const rollDecel = (s) => 0.15 + 0.35 * s;
+/** Physics measured from the real overhead clips: balls decelerate at about 0.08 m/s^2 (the simulator default is 3x stickier) and cushions return about 0.65 of the speed. */
+export const REAL_PHYSICS = { decel: (s) => 0.085 + 0.04 * s, E: 0.65 };
+export const SIM_PHYSICS = { decel: rollDecel, E: 0.78 };
 export const CUSHION_W = 0.05; // width of the cushion top that is visible outside the nose line
 
 export const CM = 0.075;   // corner pocket mouth: jaw tips sit this far from the corner along each rail
@@ -65,7 +70,7 @@ export class World {
     this.L = L; this.W = W; this.rng = rng; this.t = 0;
     this.balls = [];
     this.events = [];
-    this.r = BALL_R;
+    this.r = BALL_R; this.phys = REAL_PHYSICS;
     this.rack();
   }
 
@@ -129,7 +134,7 @@ export class World {
       if (b.pocketed) continue;
       const s = Math.hypot(b.vx, b.vy);
       if (s > 0) {
-        const dec = (0.15 + 0.35 * s) * h;
+        const dec = this.phys.decel(s) * h;
         if (s <= dec) { b.vx = 0; b.vy = 0; }
         else { const k = (s - dec) / s; b.vx *= k; b.vy *= k; }
         b.x += b.vx * h; b.y += b.vy * h; b.dx += b.vx * h; b.dy += b.vy * h;
@@ -165,7 +170,7 @@ export class World {
         }
       }
       // cushions
-      const E = 0.78;
+      const E = this.phys.E;
       if (b.y < r && inSeg(b.x, g.hSegs)) { if (b.vy < 0) { this.rail(b, -b.vy, t); b.vy = -b.vy * E; b.vx *= 0.985; } b.y = r; }
       if (b.y > this.W - r && inSeg(b.x, g.hSegs)) { if (b.vy > 0) { this.rail(b, b.vy, t); b.vy = -b.vy * E; b.vx *= 0.985; } b.y = this.W - r; }
       if (b.x < r && inSeg(b.y, g.vSegs)) { if (b.vx < 0) { this.rail(b, -b.vx, t); b.vx = -b.vx * E; b.vy *= 0.985; } b.x = r; }

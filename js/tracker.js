@@ -168,7 +168,7 @@ export class Tracker {
 
     // relocation: unmatched detections that look like a missing / pocketed / absent ball (ball in hand, re-spot)
     dets.forEach((d, j) => {
-      if (usedDet.has(j)) return;
+      if (usedDet.has(j) || d.hand) return;      // a detection inside a hand/arm/cue blob must not bring a ball back
       let k = 0, bs = 0; for (let i = 0; i < 16; i++) if (d.scores[i] > bs) { bs = d.scores[i]; k = i; }
       if (bs < 0.5) return;
       if (fgProbe && fgProbe(d.x, d.y, 1.8 * this.r) > 0.7) return;     // surrounded by non-cloth: a watch or knuckle on an arm, not a ball that reappeared

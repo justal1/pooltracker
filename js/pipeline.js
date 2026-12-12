@@ -149,6 +149,7 @@ export class Pipeline {
     {
       const R = this.tracker.r, prev = this._unk || [], next = [];
       for (const d of dets) {
+        if (d.hand) continue;          // part of a hand, arm or cue, not a ball
         if (this.tracker.tracks.some((tr) => tr.status === 'active' && tr.missing === 0 && Math.hypot(tr.x - d.x, tr.y - d.y) < 1.3 * R)) continue;
         const p = prev.find((q) => Math.hypot(q.x - d.x, q.y - d.y) < 0.7 * R);
         next.push({ x: d.x, y: d.y, n: p ? p.n + 1 : 1 });

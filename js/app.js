@@ -511,20 +511,30 @@ function drawTop() {
     if (unsure) { c.setLineDash([4, 4]); c.strokeStyle = 'rgba(255,255,255,.55)'; c.lineWidth = 1.5; c.beginPath(); c.arc(x, y, r * 1.05, 0, 7); c.stroke(); c.setLineDash([]); if (bl.missT > 3) { c.fillStyle = '#fff'; c.font = `bold ${Math.round(r)}px system-ui`; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText('?', x, y); } }
     if (showVel && bl.mode === 'moving' && !unsure) { const k = 0.15; c.strokeStyle = '#ffd36b'; c.lineWidth = 2.5; c.beginPath(); c.moveTo(x, y); c.lineTo(x + bl.vx * k * s, y + bl.vy * k * s); c.stroke(); }
   }
-  // where the moving balls are going: the physics run forward from the model, drawn as dashed straight legs ending in a ring
+  // where the moving balls are going: the physics run forward from the model. The path is the central run; the chance of each pot comes
+  // from an ensemble (the same physics with the velocities jittered by how well we know them), which is honest about close calls
   if ($('ovFc').checked && mdl.anyMoving()) {
-    if (S.fcFrame !== mdl.frame && (!S.fc || mdl.frame - (S.fcFrame || 0) >= 3)) { S.fc = mdl.forecast(4); S.fcFrame = mdl.frame; }
-    const fc = S.fc;
+    if (S.fcFrame !== mdl.frame && (!S.fc || mdl.frame - (S.fcFrame || 0) >= (S.fcEvery || 6))) {
+      const t0 = performance.now(); S.fc = mdl.ensemble(S.fcK || 8, 4); S.fcFrame = mdl.frame;
+      const ms = performance.now() - t0; document.documentElement.dataset.fcms = Math.round(ms) + 'ms K' + (S.fcK || 8); S.fcEvery = ms > 60 ? 14 : ms > 30 ? 9 : 6; S.fcK = ms > 90 ? 4 : 8;        // slow phone: forecast less often, with fewer runs
+    }
+    const en = S.fc, fc = en && en.main;
     if (fc) {
       c.save(); c.lineWidth = 2; c.setLineDash([3, 5]); c.lineCap = 'round';
       for (const id in fc.paths) {
         const pts = fc.paths[id]; if (pts.length < 2) continue;
         c.strokeStyle = id === '0' ? 'rgba(255,255,255,.7)' : ballCss(+id); c.globalAlpha = 0.75; c.beginPath();
         pts.forEach((p, i) => { const [px, py] = toTop(p[0], p[1]); i ? c.lineTo(px, py) : c.moveTo(px, py); }); c.stroke();
-        const e = pts[pts.length - 1], [ex, ey] = toTop(e[0], e[1]); c.setLineDash([]); c.globalAlpha = 0.9; c.beginPath(); c.arc(ex, ey, r * 0.95, 0, 7); c.stroke(); c.setLineDash([3, 5]);
+        if ((en.spread[id] ?? 1) < 0.05 && !(id in en.potProb && en.potProb[id] >= 0.5)) { const e = pts[pts.length - 1], [ex, ey] = toTop(e[0], e[1]); c.setLineDash([]); c.globalAlpha = 0.9; c.beginPath(); c.arc(ex, ey, r * 0.95, 0, 7); c.stroke(); c.setLineDash([3, 5]); }   // only where the end spot is well known
       }
       c.restore();
-      for (const pt of fc.pots) { const bl = mdl.balls[pt.id]; if (!bl) continue; c.fillStyle = '#7dffb2'; c.font = `bold ${Math.round(r * 1.1)}px system-ui`; c.textAlign = 'center'; c.textBaseline = 'middle'; const p0 = fc.paths[pt.id]; const e = p0 && p0[p0.length - 1]; if (e) { const [ex, ey] = toTop(e[0], e[1]); c.fillText('POT?', ex, ey - r * 1.8); } }
+      for (const id in en.potProb) {
+        const pr = en.potProb[id]; if (pr < 0.25) continue;
+        const pts = fc.paths[id] || []; const e = pts.length ? pts[pts.length - 1] : (mdl.balls[id] ? [mdl.balls[id].x, mdl.balls[id].y] : null); if (!e) continue;
+        const [ex, ey] = toTop(e[0], e[1]); c.font = `bold ${Math.round(r * 1.05)}px system-ui`; c.textAlign = 'center'; c.textBaseline = 'middle';
+        const label = `POT ${Math.round(pr * 100)}%`, w = c.measureText(label).width + 8;
+        c.fillStyle = 'rgba(0,0,0,.6)'; c.fillRect(ex - w / 2, ey - r * 2.4, w, r * 1.4); c.fillStyle = pr >= 0.66 ? '#7dffb2' : pr >= 0.4 ? '#ffd36b' : '#ff9a8a'; c.fillText(label, ex, ey - r * 1.7);
+      }
     }
   } else S.fc = null;
   // a ball the detector can see but that no track has claimed yet: still show it, as a plain ball marked "?"
