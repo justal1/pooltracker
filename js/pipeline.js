@@ -6,6 +6,8 @@ import { TABLES } from './sim.js';
 import { AimTracker } from './aim.js';
 import { completeRack } from './rack.js';
 import { TableModel } from './model.js';
+import { PhysicsFitter } from './calib.js';
+import { TableAudit } from './audit.js';
 import { BALL_R } from './ballset.js';
 
 export class Pipeline {
@@ -31,8 +33,9 @@ export class Pipeline {
     const { L, W } = TABLES[name];
     this.tableName = name; this.L = L; this.W = W;
     this.vision = new TableVision(L, W, this.opts.vision || {});
-    this.tracker = new Tracker(L, W, this.opts.tracker || {});
+    this.tracker = new Tracker(L, W, this.opts.tracker || {}); this.tracker.priorApp = this.priorApp || null;
     this.model = new TableModel(L, W);
+    this.fitter = new PhysicsFitter(L, W, this.tracker.r); this.audit = new TableAudit();
     this.calibrated = false; this.started = false;
   }
 
@@ -61,12 +64,21 @@ export class Pipeline {
   }
 
   /** (Re)initialise identities from the current frame, e.g. a freshly racked table. */
+  /** Look at the table without starting: how many balls, whether a hand/cue is in view, and whether the balls are the same as the last look. */
+  probeStart(img) {
+    this.vision.warp(img); this.vision.updateCloth();
+    const dets = this.vision.detect().filter((d) => !d.weak), hands = dets.filter((d) => d.hand).length, prev = this.probePrev || [];
+    const still = prev.length === dets.length && dets.every((d) => prev.some((q) => Math.hypot(q.x - d.x, q.y - d.y) < 0.012));
+    this.probePrev = dets.map((d) => ({ x: d.x, y: d.y }));
+    return { n: dets.length, hands, still };
+  }
+
   start(img, t) {
     this.vision.warp(img);
     this.vision.updateCloth();
     let dets = this.vision.detect();
     const rk = completeRack(dets, this.vision, BALL_R); dets = rk.dets; this.rackFit = rk.fit;
-    const ids = this.tracker.init(dets, t, rk.fit && rk.fit.matched >= 12 ? rk.centre : -1); this.startCount = ids.length; this.model.reset();
+    const ids = this.tracker.init(dets, t, rk.fit && rk.fit.matched >= 12 ? rk.centre : -1); this.startCount = ids.length; this.model.reset(); this.audit.reset();
     this.game.reset();
     this.results = []; this.log = [];
     this.practice = { shots: 0, pots: 0, streak: 0, best: 0, scratches: 0, cleared: null };
@@ -135,6 +147,7 @@ export class Pipeline {
   addLog(t, text, kind = 'info') { this.log.push({ t, text, kind }); if (this.log.length > 400) this.log.shift(); }
 
   process(img, t) {
+    this.curImg = img;
     this.frameNo++;
     const v = this.vision;
     v.warp(img);
@@ -144,6 +157,13 @@ export class Pipeline {
     this.lastDets = dets;
     const events = this.tracker.update(dets, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
     this.model.update(this.tracker, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
+    if (this.fitting !== false) this.fitter.observe(this.tracker, t);
+    if (this.auditing !== false) for (const e of this.audit.update(this, dets, t)) {
+      events.push(e);
+      if (e.kind === 'remove') this.addLog(t, `Table check: ball ${e.id === 0 ? '(cue)' : e.id} is not on the table (nothing there), removed`, 'info');
+      else if (e.kind === 'move') this.addLog(t, `Table check: ball ${e.id === 0 ? '(cue)' : e.id} was not where I thought, moved it`, 'info');
+      else if (e.kind === 'swap') this.addLog(t, `Table check: balls ${e.a} and ${e.b} were the wrong way round, swapped`, 'info');
+    }
     // balls seen but not (yet) claimed by any track. Hands and fingers flicker and move; a real ball sits still, so only report
     // an unidentified ball once it has stayed put for ~0.3 s
     {
@@ -161,7 +181,7 @@ export class Pipeline {
     }
     // where is the player aiming? only meaningful while the cue ball sits still and is visible
     const cue = this.tracker.tracks[0];
-    this.aimInfo = this.aimTracker.update(v, cue.status === 'active' && cue.missing === 0 && cue.rest && !this.tracker.shot ? { x: cue.x, y: cue.y } : null);
+    this.aimInfo = this.aimTracker.update(v, cue.status === 'active' && cue.missing === 0 && cue.rest && !this.tracker.shot ? { x: cue.x, y: cue.y } : null, this.curImg, t);
     if (this.drill && !this.tracker.shot && (this.tracker.stillFrames || 0) >= 10) {
       const T = this.tracker.tracks, c = T[0], b = T[this.drill.ball];
       if (c.status === 'active' && b.status === 'active' && !c.missing && !b.missing) this.drill.setup = { cue: [c.x, c.y], ball: [b.x, b.y] };
@@ -198,7 +218,7 @@ export class Pipeline {
       const inRack = dets.filter((d) => d.x > 0.62 * this.L && Math.abs(d.y - this.W / 2) < 0.22).length;
       if (inRack >= 14) {
         const rk2 = completeRack(dets, this.vision, BALL_R);
-        const ids = this.tracker.init(rk2.dets, t, rk2.fit && rk2.fit.matched >= 12 ? rk2.centre : -1); this.startCount = ids.length; this.model.reset(); this.game.reset(); this.pendingRack = false; this.gameNo++; this.restartIdx = this.results.length;
+        const ids = this.tracker.init(rk2.dets, t, rk2.fit && rk2.fit.matched >= 12 ? rk2.centre : -1); this.startCount = ids.length; this.model.reset(); this.audit.reset(); this.game.reset(); this.pendingRack = false; this.gameNo++; this.restartIdx = this.results.length;
         this.stats.shots = 0;
         this.addLog(t, `New rack detected (${ids.length} balls); new game`, 'info');
         out.restarted = true;

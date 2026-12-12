@@ -1,5 +1,6 @@
 // UI wiring: sources (simulator / camera / video file), calibration handles, twin view, game panel.
-import { SimGame, TABLES } from './sim.js';
+import { SimGame, TABLES, REAL_PHYSICS, setPhysics } from './sim.js';
+import { profiles, learnBalls, scaleCheck } from './calib.js';
 import { SimCamera } from './render.js';
 import { Pipeline } from './pipeline.js';
 import { BALLS, ballCss, BALL_R } from './ballset.js';
@@ -44,6 +45,7 @@ function makePipe() {
   S.pipe = new Pipeline(S.table, { vision: { warpW: S.quality, cushion: (+$('numCushion').value || 50) / 1000 } });
   S.pipe.game.players[0].name = $('nm0').value; S.pipe.game.players[1].name = $('nm1').value;
   S.logCount = -1;
+  S.pipe.priorApp = S.priorApp || null; S.pipe.tracker.priorApp = S.priorApp || null;
 }
 
 function setupSim() {
@@ -67,7 +69,7 @@ function setMode(m) {
   else {
     S.sim = null; S.cam = null; makePipe(); topSize(); S.img = null;
     rctx.clearRect(0, 0, raw.width, raw.height);
-    $('rawMsg').textContent = m === 'camera' ? '▶  Tap here to start the camera' : 'Choose a video file';
+    $('rawMsg').textContent = m === 'camera' ? '▶  Tap here to start the camera' : S.videoLoaded ? '' : '📁  Tap here to choose a video file';
     updateMode();
   }
   syncTap();
@@ -162,7 +164,7 @@ function wireLens() {
   $('fishK').oninput = () => { S.fish.k = +$('fishK').value; S.firstFrame = true; };
 }
 
-function syncTap() { const cv = $('raw').parentElement; cv.classList.toggle('tap', S.mode === 'camera' && !S.stream); }
+function syncTap() { const cv = $('raw').parentElement; cv.classList.toggle('tap', (S.mode === 'camera' && !S.stream) || (S.mode === 'video' && !S.videoLoaded)); }
 function stopCamera() {
   if (S.stream) { S.stream.getTracks().forEach((t) => t.stop()); S.stream = null; }
   if (S.wake) { try { S.wake.release(); } catch (e) { /* ignore */ } S.wake = null; }
@@ -172,7 +174,7 @@ function stopCamera() {
 function loadVideo(file) {
   if (!file) return;
   stopCamera();
-  S.video.src = URL.createObjectURL(file); S.video.loop = true; S.video.muted = true;
+  S.video.src = URL.createObjectURL(file); S.video.loop = true; S.video.muted = true; S.videoLoaded = true; S.autoStart = true; if (S.pipe) S.pipe.started = false; syncTap();
   S.video.play().then(() => { $('rawMsg').textContent = ''; S.firstFrame = true; });
 }
 
@@ -258,11 +260,22 @@ function frameVideo(now) {
   }
   S.procMs = 0.9 * S.procMs + 0.1 * (performance.now() - t0);
   if (first && !S.pipe.calibrated) autoDetect();
+  // a freshly loaded video starts tracking by itself, but only once the table is found and the balls are set out and still with no hand
+  // or cue in view; starting on a scene in motion misnames balls (wrong cue ball) and leaves phantoms
+  if (S.autoStart && S.mode === 'video' && !S.pipe.started) {
+    S.autoN = (S.autoN || 0) + 1;
+    if (S.pipe.calibrated && S.autoN % 6 === 0) {
+      const pr = S.pipe.probeStart(S.img);
+      S.autoOk = pr.n >= 5 && pr.hands === 0 && pr.still ? (S.autoOk || 0) + 1 : 0;
+      if (S.autoOk >= 4) { S.autoStart = false; S.autoN = 0; S.autoOk = 0; startTracking(); }
+    }
+  } else if (S.pipe.started || S.mode !== 'video') { S.autoStart = false; S.autoN = 0; S.autoOk = 0; }
   tick();
 }
 
 function handle(out) {
   const now = performance.now();
+  calAutoRefine(); if (S.cal && (S.calTick = (S.calTick || 0)) >= 0 && now - (S.calUi || 0) > 400) { S.calUi = now; calRollStatus(); }
   for (const e of out.events || []) { if (e.type === 'shotStart') { S.shotT0 = now; S.shotT1 = null; } if (e.type === 'shotEnd') S.shotT1 = now; }
   if (out.results.length) S.clipCaption = out.results[out.results.length - 1].res.message;
   if (out.results.length) renderGame(true);
@@ -342,6 +355,40 @@ function getPrediction(now) {
   const res = predictAim(L, W, pipe.tracker.tracks, ai.angle, speed);
   S.pred = { angle: ai.angle, sig, speed, t: now, res, conf: ai.conf };
   return S.pred;
+}
+
+/** The detected cue stick, drawn in the twin: tip just behind the cue ball, running back along the detected line. */
+function drawCueStick(c, r) {
+  const pipe = S.pipe, ai = pipe.aimInfo, cue0 = pipe.tracker.tracks[0], now = performance.now(), ps = S.stick;
+  const live = ai && $('chkAim').checked && !S.drillSetup && cue0.status === 'active' && cue0.missing === 0 && !pipe.tracker.shot;
+  if (live) {
+    // smooth the pose so it glides rather than twitches: a reading far from the shown angle must persist before it is followed
+    const gapNew = Math.min(0.4, Math.max(0.012, ai.tip || 0.02));
+    if (!ps || now - ps.seen > 1500) S.stick = { angle: ai.angle, gap: gapNew, seen: now, alpha: 0, bx: cue0.x, by: cue0.y };
+    else {
+      let d = ai.angle - ps.angle; d = Math.atan2(Math.sin(d), Math.cos(d));
+      if (Math.abs(d) > 0.35) { ps.jumpT = ps.jumpT || now; if (now - ps.jumpT > 500) { ps.angle = ai.angle; ps.jumpT = 0; } }
+      else { ps.jumpT = 0; ps.angle += d * 0.2; }
+      ps.gap += (gapNew - ps.gap) * 0.25; ps.seen = now; ps.bx = cue0.x; ps.by = cue0.y;
+    }
+    S.stick.alpha = Math.min(1, S.stick.alpha + 0.12); S.stick.fade = now;
+  }
+  const st = S.stick;
+  if (!st) return;
+  if (!live) { st.alpha = Math.max(0, st.alpha - (now - (st.fade || now)) / 450); st.fade = now; }       // after the strike it stays put and fades out
+  if (st.alpha <= 0.01) return;
+  const gap = st.gap, len = 0.75, ca = Math.cos(st.angle), sa = Math.sin(st.angle), conf = ai ? ai.conf : 40;
+  const cue = { x: st.bx, y: st.by };
+  const [x0, y0] = toTop(cue.x - ca * gap, cue.y - sa * gap), [x1, y1] = toTop(cue.x - ca * (gap + len), cue.y - sa * (gap + len));
+  const nx = -(y1 - y0), ny = x1 - x0, nl = Math.hypot(nx, ny) || 1, wt = r * 0.32, wb = r * 0.62;
+  c.save(); c.lineCap = 'round';
+  c.globalAlpha = st.alpha * (0.6 + 0.4 * Math.min(1, conf / 40 || 0.6));
+  c.fillStyle = '#d9b27a'; c.strokeStyle = 'rgba(0,0,0,.55)'; c.lineWidth = 1.2;
+  c.beginPath(); c.moveTo(x0 + nx / nl * wt, y0 + ny / nl * wt); c.lineTo(x1 + nx / nl * wb, y1 + ny / nl * wb); c.lineTo(x1 - nx / nl * wb, y1 - ny / nl * wb); c.lineTo(x0 - nx / nl * wt, y0 - ny / nl * wt); c.closePath(); c.fill(); c.stroke();
+  c.fillStyle = '#5aa0d8'; const tx = x0 + (x1 - x0) * 0.025, ty = y0 + (y1 - y0) * 0.025;     // blue chalked tip
+  c.beginPath(); c.arc(x0, y0, wt * 1.05, 0, 7); c.fill();
+  c.strokeStyle = 'rgba(0,0,0,.35)'; c.lineWidth = wb * 0.5; c.beginPath(); c.moveTo(x0 + (x1 - x0) * 0.78, y0 + (y1 - y0) * 0.78); c.lineTo(x1, y1); c.stroke();   // dark butt
+  c.restore();
 }
 
 function drawPrediction(c, pred, s, r) {
@@ -482,11 +529,13 @@ function drawTop() {
 
   // clip table area for overlays
   const showTrails = $('ovTrails').checked, showVel = $('ovVel').checked, showDets = $('ovDets').checked;
-  if (showTrails) {
+  // trails stay while the shot is live, then fade out: after a long roll they otherwise pile up into a tangle
+  const trailAge = tr.shot ? 0 : S.shotT1 ? (performance.now() - S.shotT1) / 1000 : 99, trailA = trailAge < 2.5 ? 1 : Math.max(0, 1 - (trailAge - 2.5) / 2.5);
+  if (showTrails && trailA > 0) {
     c.lineWidth = 3; c.lineJoin = 'round';
     for (const id in tr.trails) {
-      const pts = straighten(tr.trails[id], 0.012); if (pts.length < 2) continue;
-      c.strokeStyle = id === '0' ? 'rgba(255,255,255,.75)' : ballCss(+id); c.globalAlpha = 0.7; c.beginPath();
+      const pts = tr.trailFor(+id); if (pts.length < 2) continue;
+      c.strokeStyle = id === '0' ? 'rgba(255,255,255,.75)' : ballCss(+id); c.globalAlpha = 0.7 * trailA; c.beginPath();
       pts.forEach((p, i) => { const [x, y] = toTop(p[0], p[1]); i ? c.lineTo(x, y) : c.moveTo(x, y); }); c.stroke(); c.globalAlpha = 1;
     }
   }
@@ -502,6 +551,7 @@ function drawTop() {
   drawDrill(c, r);
   const pred = S.drillSetup ? null : getPrediction(performance.now());
   if (pred) drawPrediction(c, pred, s, r);
+  drawCueStick(c, r);
   // balls come from the table MODEL (what we believe), never straight from this frame's detections, so nothing blinks
   const mdl = pipe.model;
   for (const bl of mdl.view()) {
@@ -805,8 +855,106 @@ function wireProfiles() {
   for (const i of [0, 1]) $('nm' + i).addEventListener('change', () => { S.profDirty = true; });
 }
 
+
+// ---------------------------------------------------------------------------------------------- table calibration
+function calKv() {
+  const p = REAL_PHYSICS, act = profiles.active(), n = S.priorApp ? Object.keys(S.priorApp).length : 0;
+  kv($('calKv'), [['Table profile', act || 'none saved'], ['Table size', S.table.replace('ft', ' ft')], ['Rolling friction', `${p.a.toFixed(3)} m/s² (+${p.b.toFixed(2)}·speed)`], ['Cushion bounce', `${Math.round(p.E * 100)}% of speed kept`], ['Ball colours learned', n ? `${n} balls` : 'not yet']]);
+  const sel = $('calList'), all = profiles.all(); sel.innerHTML = '';
+  for (const name of Object.keys(all)) { const o = document.createElement('option'); o.value = name; o.textContent = name; sel.appendChild(o); }
+  if (act && all[act]) sel.value = act;
+}
+function calApply(name) {
+  const p = profiles.get(name); if (!p) return false;
+  if (p.table && TABLES[p.table] && p.table !== S.table) { S.table = p.table; $('selTable').value = p.table; if (S.mode === 'sim') setupSim(); else makePipe(); }
+  setPhysics(p.physics); S.priorApp = p.balls && Object.keys(p.balls).length ? p.balls : null;
+  if (S.pipe) { S.pipe.priorApp = S.priorApp; S.pipe.tracker.priorApp = S.priorApp; }
+  profiles.setActive(name); $('calName').value = name; calKv(); return true;
+}
+function calSaveProfile() {
+  const name = ($('calName').value || '').trim() || 'My table';
+  profiles.save(name, { table: S.table, physics: { a: +REAL_PHYSICS.a.toFixed(4), b: REAL_PHYSICS.b, E: +REAL_PHYSICS.E.toFixed(3) }, balls: S.priorApp || {} });
+  profiles.setActive(name); $('calName').value = name; calKv(); flash(`Saved “${name}”`);
+}
+function calRollStatus() {
+  const f = S.pipe && S.pipe.fitter; if (!f || !S.cal) return;
+  const r = f.result(), msg = $('calRollMsg');
+  msg.innerHTML = `Straight rolls measured: <b>${r.nDecel}</b> (need 6) · cushion bounces: <b>${r.nBounce}</b> (need 3)` + (r.okDecel && r.okBounce ? ' <span class="ok">· enough data, press Apply results</span>' : r.okDecel ? ' · now bounce the ball off a cushion' : '');
+}
+function calAutoRefine() {
+  if (!$('calAuto').checked || !S.pipe || !S.pipe.fitter) return;
+  S.calTick = (S.calTick || 0) + 1; if (S.calTick % 120) return;
+  const r = S.pipe.fitter.result(); if (!r.okDecel && !r.okBounce) return;
+  const p = REAL_PHYSICS, before = [p.a, p.E];
+  setPhysics({ a: r.okDecel ? r.a : undefined, E: r.okBounce ? r.E : undefined });
+  if (Math.abs(p.a - before[0]) > 0.002 || Math.abs(p.E - before[1]) > 0.01) { calKv(); const act = profiles.active(); if (act) profiles.save(act, { physics: { a: +p.a.toFixed(4), b: p.b, E: +p.E.toFixed(3) } }); }
+}
+function wireCal() {
+  $('calSave').onclick = calSaveProfile;
+  $('calLoad').onclick = () => { const n = $('calList').value; if (n && calApply(n)) flash(`Loaded “${n}”`); };
+  $('calDel').onclick = () => { const n = $('calList').value; if (n) { profiles.remove(n); if (profiles.active() === n) profiles.setActive(''); calKv(); } };
+  $('calSize').onclick = () => {
+    if (!S.pipe.started) { $('calSizeMsg').textContent = 'Press Start first, with the balls racked.'; return; }
+    const r = scaleCheck(S.pipe.tracker.tracks, S.table, S.pipe.tracker.r); S.sizeCheck = r;
+    $('calSizeMsg').innerHTML = `<span class="${r.ok === true ? 'ok' : r.ok === false ? 'bad' : ''}">${r.note}</span>`;
+    $('calSizeFix').classList.toggle('hide', !(r.ok === false && r.suggest && r.suggest !== S.table));
+    if (r.ok === false && r.suggest) $('calSizeFix').textContent = `Switch to ${r.suggest.replace('ft', ' ft')}`;
+  };
+  $('calSizeFix').onclick = () => { const r = S.sizeCheck; if (!r || !r.suggest) return; $('selTable').value = r.suggest; $('selTable').onchange(); $('calSizeFix').classList.add('hide'); $('calSizeMsg').textContent = `Switched to ${r.suggest.replace('ft', ' ft')}. Press Start again and re-check.`; };
+  $('calRoll').onclick = () => { if (!S.pipe.started) { $('calRollMsg').textContent = 'Press Start first.'; return; } S.cal = { t0: performance.now() }; S.pipe.fitter.reset(); calRollStatus(); };
+  $('calApply').onclick = () => {
+    const r = S.pipe.fitter.result();
+    if (!r.okDecel && !r.okBounce) { $('calRollMsg').innerHTML = '<span class="bad">Not enough rolls measured yet.</span> Hit the cue ball a few more times.'; return; }
+    setPhysics({ a: r.okDecel ? r.a : undefined, E: r.okBounce ? r.E : undefined }); S.cal = null; calKv();
+    $('calRollMsg').innerHTML = `<span class="ok">Applied:</span> rolling friction ${REAL_PHYSICS.a.toFixed(3)} m/s²${r.okDecel ? '' : ' (default, not enough rolls)'}, cushions keep ${Math.round(REAL_PHYSICS.E * 100)}%${r.okBounce ? '' : ' (default, no bounce seen)'}. Press “Save table” to keep it.`;
+  };
+  $('calBalls').onclick = () => {
+    if (!S.pipe.started) { $('calBallsMsg').textContent = 'Press Start first, with the balls racked.'; return; }
+    const b = learnBalls(S.pipe.tracker), n = Object.keys(b).length;
+    if (n < 8) { $('calBallsMsg').innerHTML = '<span class="bad">Only ' + n + ' balls are tracked right now. Rack the balls and start again.</span>'; return; }
+    S.priorApp = b; S.pipe.priorApp = b; S.pipe.tracker.priorApp = b; calKv(); $('calBallsMsg').innerHTML = `<span class="ok">Learned ${n} balls.</span> Press “Save table” to keep them.`;
+  };
+  { const qp = new URLSearchParams(location.search).get('calprofile');          // dev/test hook: ?calprofile=9ft,0.12,0.7
+    if (qp) { const [t, a, E] = qp.split(','); profiles.save('Test table', { table: t, physics: { a: +a, b: 0.04, E: +E }, balls: {} }); profiles.setActive('Test table'); } }
+  const act = profiles.active(); if (act && profiles.get(act)) calApply(act); else calKv();
+}
+
+// ---------------------------------------------------------------------------------------------- guide, status strip, phone navigation
+function guideState() {
+  if (S.mode === 'sim' && new URLSearchParams(location.search).has('guidesim')) return S.pipe && S.pipe.started ? { done: true } : null;   // test hook
+  if (S.mode === 'sim' || !S.pipe) return null;
+  if (S.pipe.started) return { done: true };
+  if (S.mode === 'camera' && !S.stream) return { n: 1, text: 'Hold the phone (or mount the camera) straight above the table so all four cushions are in view.', btn: 'Start camera', act: () => startCamera() };
+  if (S.mode === 'video' && !S.videoLoaded) return { n: 1, text: 'Pick a video of a pool table filmed from directly above.', btn: 'Choose video', act: () => $('fileVid').click() };
+  if (!S.pipe.calibrated) return { n: 2, text: 'Find the table. Line the green outline up with the cushion edges, dragging the corner handles if it is off.', btn: 'Find table', act: () => autoDetect() };
+  return { n: 3, text: 'Set the balls out (a full rack works best), keep hands clear, then start.', btn: 'Rack & start', act: () => $('btnStart').click() };
+}
+function renderGuide() {
+  const g = guideState(), guide = $('guide'), strip = $('strip');
+  if (!g) { guide.hidden = true; strip.hidden = true; return; }
+  if (g.done) {
+    guide.hidden = true; strip.hidden = false;
+    const t = ($('banner').textContent || '').trim(); $('stripText').textContent = t && t !== 'Waiting to start…' ? t : 'Tracking the table';
+    if (!S.viewAuto) { S.viewAuto = true; setView('top'); }          // once play starts, the clean table view is the one to watch
+    return;
+  }
+  S.viewAuto = false; strip.hidden = true; guide.hidden = false; S.guideAct = g.act;
+  $('guideStep').textContent = `Step ${g.n} of 3`; $('guideText').textContent = g.text; $('guideBtn').textContent = g.btn;
+}
+function setView(v) { document.body.dataset.view = v; document.querySelectorAll('#mvSeg button').forEach((b) => b.classList.toggle('on', b.dataset.v === v)); }
+function setSection(sec) { document.body.dataset.sec = sec; document.querySelectorAll('#botnav button').forEach((b) => b.classList.toggle('on', b.dataset.sec === sec)); window.scrollTo(0, 0); }
+function wireNav() {
+  document.querySelectorAll('#botnav button').forEach((b) => b.addEventListener('click', () => setSection(b.dataset.sec)));
+  document.querySelectorAll('#mvSeg button').forEach((b) => b.addEventListener('click', () => { S.viewAuto = true; setView(b.dataset.v); }));
+  $('guideBtn').onclick = () => { if (S.guideAct) S.guideAct(); setTimeout(renderGuide, 250); };
+  $('strip').onclick = () => setSection('game');
+  $('stripRack').onclick = (e) => { e.stopPropagation(); $('btnStart').click(); };
+  { const qp = new URLSearchParams(location.search); setSection(['play', 'game', 'table', 'people', 'more'].includes(qp.get('sec')) ? qp.get('sec') : 'play'); setView(qp.get('view') === 'top' ? 'top' : 'cam'); }
+  setInterval(renderGuide, 400); renderGuide();
+}
+
 function wire() {
-  wireProfiles(); wireMoved(); wireDrill(); wireClips();
+  wireNav(); wireCal(); wireProfiles(); wireMoved(); wireDrill(); wireClips();
   document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
   document.querySelectorAll('#viewSeg button').forEach((b) => b.addEventListener('click', () => { S.view = b.dataset.v; document.querySelectorAll('#viewSeg button').forEach((x) => x.classList.toggle('on', x === b)); }));
   $('btnAuto').onclick = autoDetect;
@@ -825,7 +973,7 @@ function wire() {
   $('rngNoise').oninput = () => { if (S.cam) S.cam.noise = +$('rngNoise').value; };
   $('rngShadow').oninput = () => { if (S.cam) S.cam.shadow = +$('rngShadow').value; };
   $('btnCam').onclick = () => (S.stream ? stopCamera() : startCamera());
-  $('raw').parentElement.addEventListener('click', () => { if (S.mode === 'camera' && !S.stream) startCamera(); });   // tapping the empty camera view starts it too
+  $('raw').parentElement.addEventListener('click', () => { if (S.mode === 'camera' && !S.stream) startCamera(); else if (S.mode === 'video' && !S.videoLoaded) $('fileVid').click(); });   // tapping the empty view starts the camera / opens the file picker
   $('selCam').onchange = startCamera;
   wireLens();
   $('logo').onclick = () => playIntro();

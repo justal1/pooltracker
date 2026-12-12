@@ -176,40 +176,70 @@ export function closestApproach(ax, ay, avx, avy, bx, by, bvx, bvy, dt) {
   return { d: Math.hypot(dx + wx * tau, dy + wy * tau), tau };
 }
 
-/** Turn a jittery tracked path into what the ball really did: straight legs with corners only where it hit something.
- *  Douglas-Peucker finds the corners (eps metres of allowed wobble), then each leg is refitted by least squares and
- *  corners are placed where neighbouring legs intersect. */
-export function straighten(pts, eps = 0.012) {
-  const n = pts.length; if (n < 3) return pts.map((p) => p.slice());
-  const keep = new Uint8Array(n); keep[0] = keep[n - 1] = 1;
-  const stack = [[0, n - 1]];
+/** Douglas-Peucker: the indices of the points that must be kept for the path to stay within eps metres of the original. */
+function dpIndices(pts, eps, lo = 0, hi = pts.length - 1) {
+  const keep = new Set([lo, hi]), stack = [[lo, hi]];
   while (stack.length) {
     const [a, b] = stack.pop(); let worst = -1, wd = eps;
     const dx = pts[b][0] - pts[a][0], dy = pts[b][1] - pts[a][1], len = Math.hypot(dx, dy) || 1e-9;
     for (let i = a + 1; i < b; i++) { const d = Math.abs((pts[i][0] - pts[a][0]) * dy - (pts[i][1] - pts[a][1]) * dx) / len; if (d > wd) { wd = d; worst = i; } }
-    if (worst > 0) { keep[worst] = 1; stack.push([a, worst], [worst, b]); }
+    if (worst > 0) { keep.add(worst); stack.push([a, worst], [worst, b]); }
   }
-  const idx = []; for (let i = 0; i < n; i++) if (keep[i]) idx.push(i);
-  // least-squares line through each leg: point + unit direction
-  const lines = [];
+  return [...keep].sort((x, y) => x - y);
+}
+
+/** Fit one straight line per leg between the breakpoints (robustly: points far off the line are dropped and it is refitted), then put
+ *  each corner where neighbouring legs intersect. */
+function fitLegs(pts, idx, cornerCross = 0.12, cornerReach = 0.06) {
+  const n = pts.length, lines = [];
   for (let k = 0; k + 1 < idx.length; k++) {
-    const seg = pts.slice(idx[k], idx[k + 1] + 1); let mx = 0, my = 0; for (const p of seg) { mx += p[0]; my += p[1]; } mx /= seg.length; my /= seg.length;
-    let sxx = 0, sxy = 0, syy = 0; for (const p of seg) { const x = p[0] - mx, y = p[1] - my; sxx += x * x; sxy += x * y; syy += y * y; }
-    let th = 0.5 * Math.atan2(2 * sxy, sxx - syy), ux = Math.cos(th), uy = Math.sin(th);
+    let seg = pts.slice(idx[k], idx[k + 1] + 1), mx = 0, my = 0, ux = 1, uy = 0;
+    for (let pass = 0; pass < 2; pass++) {
+      mx = 0; my = 0; for (const p of seg) { mx += p[0]; my += p[1]; } mx /= seg.length; my /= seg.length;
+      let sxx = 0, sxy = 0, syy = 0; for (const p of seg) { const x = p[0] - mx, y = p[1] - my; sxx += x * x; sxy += x * y; syy += y * y; }
+      const th = 0.5 * Math.atan2(2 * sxy, sxx - syy); ux = Math.cos(th); uy = Math.sin(th);
+      if (pass === 0 && seg.length >= 6) {
+        const res = seg.map((p) => Math.abs(-(p[0] - mx) * uy + (p[1] - my) * ux)), srt = res.slice().sort((x, y) => x - y), mad = srt[srt.length >> 1], lim = Math.max(0.008, 3 * 1.48 * mad);
+        const kept = seg.filter((p, i) => res[i] <= lim); if (kept.length >= 4 && kept.length < seg.length) seg = kept; else break;
+      } else break;
+    }
     const a = pts[idx[k]], b = pts[idx[k + 1]]; if (ux * (b[0] - a[0]) + uy * (b[1] - a[1]) < 0) { ux = -ux; uy = -uy; }
     lines.push({ mx, my, ux, uy, ok: seg.length >= 3 && Math.hypot(b[0] - a[0], b[1] - a[1]) > 0.02 });
   }
   const proj = (L, p) => { const t = (p[0] - L.mx) * L.ux + (p[1] - L.my) * L.uy; return [L.mx + L.ux * t, L.my + L.uy * t]; };
-  const out = [lines[0].ok ? proj(lines[0], pts[idx[0]]) : pts[idx[0]].slice()];
+  const out = [lines[0].ok ? proj(lines[0], pts[idx[0]]) : [pts[idx[0]][0], pts[idx[0]][1]]];
   for (let k = 1; k < idx.length - 1; k++) {
     const A = lines[k - 1], B = lines[k], v = pts[idx[k]], cross = A.ux * B.uy - A.uy * B.ux;
-    let q = v.slice();
-    if (A.ok && B.ok && Math.abs(cross) > 0.12) {                       // a real corner: where the two legs meet
+    let q = [v[0], v[1]];
+    if (A.ok && B.ok && Math.abs(cross) > cornerCross) {                // a real corner: where the two legs meet
       const t = ((B.mx - A.mx) * B.uy - (B.my - A.my) * B.ux) / cross, c = [A.mx + A.ux * t, A.my + A.uy * t];
-      if (Math.hypot(c[0] - v[0], c[1] - v[1]) < 0.06) q = c;
+      if (Math.hypot(c[0] - v[0], c[1] - v[1]) < cornerReach) q = c;
     }
     out.push(q);
   }
-  const last = lines[lines.length - 1]; out.push(last.ok ? proj(last, pts[n - 1]) : pts[n - 1].slice());
+  const last = lines[lines.length - 1]; out.push(last.ok ? proj(last, pts[n - 1]) : [pts[n - 1][0], pts[n - 1][1]]);
   return out;
 }
+
+/** Turn a jittery tracked path into what the ball really did: straight legs with corners only where it hit something.
+ *  Douglas-Peucker finds the corners (eps metres of allowed wobble), then each leg is refitted by least squares. */
+export function straighten(pts, eps = 0.012) {
+  if (pts.length < 3) return pts.map((p) => [p[0], p[1]]);
+  return fitLegs(pts, dpIndices(pts, eps));
+}
+
+/** Same, but physics decides where the corners are: a ball rolls dead straight until it touches a ball or a cushion, so corners are
+ *  allowed only at the times the event log says something happened (pts are [x, y, t]; evTimes the times of this ball's hits, rail
+ *  bounces and pot). A clearly unexplained bend (more than 3 cm) still gets a corner, in case an event was missed. Everything
+ *  between events is one robust straight line, so detection wobble cannot make a path zigzag. */
+export function straightenEvents(pts, evTimes, eps = 0.03) {
+  const n = pts.length; if (n < 3) return pts.map((p) => [p[0], p[1]]);
+  const bp = new Set([0, n - 1]);
+  for (const te of evTimes) { let bi = -1, bd = 0.15; for (let i = 0; i < n; i++) { const d = Math.abs(pts[i][2] - te); if (d < bd) { bd = d; bi = i; } } if (bi > 0 && bi < n - 1) bp.add(bi); }
+  let idx = [...bp].sort((x, y) => x - y);
+  const more = new Set(idx);
+  for (let k = 0; k + 1 < idx.length; k++) for (const i of dpIndices(pts, eps, idx[k], idx[k + 1])) more.add(i);
+  idx = [...more].sort((x, y) => x - y);
+  return fitLegs(pts, idx, 0.05, 0.08);
+}
+

@@ -29,19 +29,26 @@
 
 <main>
   <div class="col">
-    <div class="views">
-      <section class="panel">
+    <div id="guide" class="guide" data-sec="play" hidden>
+      <div class="gstep" id="guideStep"></div>
+      <div class="gtext" id="guideText"></div>
+      <button class="btn pri big" id="guideBtn">Start camera</button>
+    </div>
+    <div id="strip" class="strip" data-sec="play" hidden><span class="dotlive"></span><span id="stripText"></span><span class="sp"></span><button class="btn sm" id="stripRack" title="Identify the balls again and start a new rack">Re-rack</button></div>
+    <div class="mvseg" id="mvSeg" data-sec="play"><button data-v="cam" class="on">Camera</button><button data-v="top">Table</button></div>
+    <div class="views" data-sec="play">
+      <section class="panel" id="pnlCam">
         <h2>Camera view <span class="sp"></span><button class="btn" id="btnAuto" style="padding:3px 10px;font-size:12px;text-transform:none;letter-spacing:0">Auto-detect table</button></h2>
         <div class="cv"><canvas id="raw" width="960" height="540"></canvas><div class="msg" id="rawMsg"></div></div>
       </section>
-      <section class="panel">
+      <section class="panel" id="pnlTop">
         <h2>Table view <span class="sp"></span>
           <span class="seg" id="viewSeg"><button data-v="twin" class="on">Twin</button><button data-v="cam">Warped</button><button data-v="mask">Mask</button></span></h2>
         <div class="cv"><canvas id="top" width="1060" height="560"></canvas></div>
       </section>
     </div>
 
-    <section class="panel">
+    <section class="panel" data-sec="more">
       <h2>Controls</h2>
       <div class="pad">
         <div class="controls" id="ctlCommon">
@@ -77,6 +84,18 @@
         </div>
         <p class="hint simonly">Untick “Bot plays” to shoot yourself: drag back from the cue ball and release (further = harder). After a foul, click the table to place the cue ball.</p>
 
+        <div class="controls vidonly hide" style="margin-top:10px">
+          <input type="file" id="fileVid" accept="video/*">
+          <button class="btn" id="btnVidPlay">Play / pause</button>
+        </div>
+        <p class="hint camonly vidonly hide" id="camHint">Mount the phone or camera directly above the table, looking straight down, so all four cushions are in view. Good even lighting helps. Press <b>Auto-detect table</b>, nudge the green corner handles onto the cushion noses if needed, set the balls out, then <b>Start / re-rack</b>.</p>
+        <video id="vid" playsinline muted autoplay style="position:absolute;width:2px;height:2px;opacity:0;pointer-events:none"></video>
+      </div>
+    </section>
+
+    <section class="panel camonly hide" id="camControls" data-sec="play">
+      <h2>Camera</h2>
+      <div class="pad">
         <div class="controls camonly hide" style="margin-top:10px">
           <button class="btn pri" id="btnCam">Start camera</button>
           <select id="selCam" class="hide"></select>
@@ -91,23 +110,17 @@
           <label class="chk hide" id="fishRow"><input type="checkbox" id="fishOn"> Straighten fisheye <input type="range" id="fishK" min="0.05" max="0.6" step="0.01" value="0.3"></label>
         </div>
         <p class="hint camonly hide" id="wideHint"></p>
-        <div class="controls vidonly hide" style="margin-top:10px">
-          <input type="file" id="fileVid" accept="video/*">
-          <button class="btn" id="btnVidPlay">Play / pause</button>
-        </div>
-        <p class="hint camonly vidonly hide" id="camHint">Mount the phone or camera directly above the table, looking straight down, so all four cushions are in view. Good even lighting helps. Press <b>Auto-detect table</b>, nudge the green corner handles onto the cushion noses if needed, set the balls out, then <b>Start / re-rack</b>.</p>
-        <video id="vid" playsinline muted autoplay style="position:absolute;width:2px;height:2px;opacity:0;pointer-events:none"></video>
       </div>
     </section>
 
-    <section class="panel">
+    <section class="panel" data-sec="play">
       <h2>Event log</h2>
       <div id="log"></div>
     </section>
   </div>
 
   <div class="col">
-    <section class="panel">
+    <section class="panel" data-sec="game">
       <h2>Game <span class="sp"></span><button class="btn" id="btnExport" style="padding:3px 10px;font-size:12px;text-transform:none;letter-spacing:0">Export JSON</button></h2>
       <div class="pad">
         <div class="players">
@@ -120,7 +133,33 @@
       </div>
     </section>
 
-    <section class="panel">
+    <section class="panel" id="calPanel" data-sec="table">
+      <h2>Table calibration <span class="sp"></span><button class="btn sm" id="calSave">Save table</button></h2>
+      <div class="pad">
+        <div class="hint">Do this once per table. It measures how <em>this</em> table plays, so the predicted paths and pots match it, and it remembers the balls' colours.</div>
+        <div class="row" style="margin:8px 0">
+          <label class="hint">Table name <input id="calName" placeholder="e.g. Pub 7ft" style="width:140px"></label>
+          <select id="calList" title="Saved tables"></select>
+          <button class="btn sm" id="calLoad">Load</button><button class="btn sm" id="calDel">Delete</button>
+        </div>
+        <div class="calstep"><b>1 · Check the size</b>
+          <div class="hint">Rack the balls and press Start, then check. Touching balls are exactly 114 mm apart, so they can tell if the table size is wrong.</div>
+          <button class="btn sm" id="calSize">Check size</button> <button class="btn sm hide" id="calSizeFix">Use suggested size</button>
+          <div class="hint" id="calSizeMsg"></div></div>
+        <div class="calstep"><b>2 · Roll test</b>
+          <div class="hint">Press Start test, then hit the cue ball a few times so it rolls across the table and bounces off a cushion (gentle to medium pace works best). About 4 shots is plenty.</div>
+          <button class="btn sm" id="calRoll">Start test</button> <button class="btn sm" id="calApply">Apply results</button>
+          <div class="hint" id="calRollMsg"></div></div>
+        <div class="calstep"><b>3 · Learn the balls</b>
+          <div class="hint">With the balls racked and every label correct, press this so the app remembers how this ball set looks in this light.</div>
+          <button class="btn sm" id="calBalls">Learn ball colours</button>
+          <div class="hint" id="calBallsMsg"></div></div>
+        <label class="hint"><input type="checkbox" id="calAuto" checked> Keep refining the physics from normal play</label>
+        <div class="kv" id="calKv" style="margin-top:8px"></div>
+      </div>
+    </section>
+
+    <section class="panel" data-sec="game">
       <h2>Drill <span class="sp"></span>
         <button class="btn" id="drillSet" style="padding:3px 10px;font-size:12px;text-transform:none;letter-spacing:0">Set up</button>
         <button class="btn" id="drillSkip" hidden style="padding:3px 10px;font-size:12px;text-transform:none;letter-spacing:0">No position zone</button>
@@ -133,7 +172,7 @@
       </div>
     </section>
 
-    <section class="panel">
+    <section class="panel" data-sec="game">
       <h2>Video clips</h2>
       <div class="pad">
         <div class="controls" style="padding:0 0 8px">
@@ -150,7 +189,7 @@
       </div>
     </section>
 
-    <section class="panel">
+    <section class="panel" data-sec="people">
       <h2>Players &amp; history <span class="sp"></span>
         <button class="btn" id="profOpen" style="padding:3px 10px;font-size:12px;text-transform:none;letter-spacing:0">Full profiles</button>
         <button class="btn" id="profExport" style="padding:3px 10px;font-size:12px;text-transform:none;letter-spacing:0">Export</button>
@@ -164,23 +203,23 @@
       </div>
     </section>
 
-    <section class="panel">
+    <section class="panel" data-sec="game">
       <h2>Last shot</h2>
       <div class="pad"><div class="kv" id="lastShot"><span>–</span><span>no shots yet</span></div></div>
     </section>
 
-    <section class="panel">
+    <section class="panel" data-sec="game">
       <h2>Stats</h2>
       <div class="pad"><div class="kv" id="stats"></div></div>
     </section>
 
-    <section class="panel simonly">
+    <section class="panel simonly" data-sec="more">
       <h2>Tracker vs ground truth</h2>
       <div class="pad"><div class="kv" id="metrics"></div>
       <p class="hint">The simulator knows where every ball really is, so this panel scores the vision pipeline live.</p></div>
     </section>
 
-    <section class="panel">
+    <section class="panel" data-sec="more">
       <h2>How it works</h2>
       <div class="pad hint" style="margin:0">
         Everything runs in your browser; no video leaves the device. The table is found by its cloth colour, warped to a top-down view, and balls are located with a circle Hough transform and identified by colour. A tracker keeps identities through collisions and occlusion (a player leaning over the table), spots rail hits, ball-to-ball contacts and pockets, and an 8-ball rules engine decides fouls and turns.
@@ -189,6 +228,13 @@
     </section>
   </div>
 </main>
+<nav id="botnav" aria-label="Sections">
+  <button data-sec="play" class="on"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg><span>Play</span></button>
+  <button data-sec="game"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke-width="2"/><circle cx="12" cy="12" r="3.2"/></svg><span>Game</span></button>
+  <button data-sec="table"><svg viewBox="0 0 24 24"><path d="M12 3v5M12 16v5M3 12h5M16 12h5" stroke-width="2" fill="none"/><circle cx="12" cy="12" r="3" fill="none" stroke-width="2"/></svg><span>Table</span></button>
+  <button data-sec="people"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.6"/><path d="M4.5 20c.8-4 4-6 7.5-6s6.700 2 7.500 6z"/></svg><span>Players</span></button>
+  <button data-sec="more"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10" stroke-width="2" fill="none"/><circle cx="16" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></svg><span>Settings</span></button>
+</nav>
 <div class="wide"><section class="panel" id="profView" hidden>
   <h2>Player profiles <span class="sp"></span><button class="btn sm" id="profClose">Close</button></h2>
   <div id="profBody"></div>

@@ -87,6 +87,7 @@ async function integration() {
   const cam = new SimCamera(sim, { noise: P('noise', 2.6), shadow: P('shadow', 0.22), rotDeg: P('rot', 2.3) });
   const pipe = new Pipeline(table, { vision: q.has('warp') ? { warpW: P('warp', 800) } : {} });
   if (q.has('drop')) pipe.dropRate = P('drop', 0.1);
+  if (q.has('phys')) { const [pa, pb, pe] = q.get('phys').split(',').map(Number); sim.world.phys = { a: pa, b: pb, E: pe, decel(s) { return this.a + this.b * s; } }; window.__tp = { a: pa, b: pb, E: pe }; }
   const dt = 1 / 30, r = sim.world.r;
 
   let img = cam.render();
@@ -146,6 +147,25 @@ async function integration() {
     img = cam.render();
     let t1 = performance.now();
     const o = pipe.process(img, t);
+    if (q.has('noaudit')) pipe.auditing = false;
+    if (q.has('inject')) {
+      const J = (window.__inj ||= { next: 14, n: 0, items: [] }), T = pipe.tracker, rr = pipe.tracker.r;
+      if (pipe.tracker.started && !sim.world.moving() && !sim.person.on && t > J.next) {
+        const act = T.tracks.filter((tr) => tr.status === 'active' && tr.rest && tr.id > 0 && tr.missing === 0), gone = T.tracks.filter((tr) => tr.status === 'pocketed' && tr.id > 0 && tr.id !== 8);
+        const kind = J.n % 2 === 0 ? 'phantom' : 'swap';
+        if (kind === 'phantom' && gone.length) {
+          const tr = gone[0]; let x, y, ok = false; for (let k = 0; k < 80 && !ok; k++) { x = 0.25 + 1.4 * Math.random() * (sim.world.L / 2.54); y = 0.2 + 0.85 * Math.random() * (sim.world.W / 1.27); ok = sim.world.balls.every((b) => b.pocketed || Math.hypot(b.x - x, b.y - y) > 0.2); }
+          if (ok) { Object.assign(tr, { status: 'active', x, y, restX: x, restY: y, rest: true, svx: 0, svy: 0, rv: [0, 0], rvPrev: [0, 0], prev: [x, y], hist: [[x, y]], missing: 0, lastT: t, pocket: -1 }); J.items.push({ kind, id: tr.id, t0: t, done: null }); J.n++; J.next = t + 14; }
+        } else if (kind === 'swap' && act.length >= 6) {
+          const a = act[Math.floor(Math.random() * act.length)]; const b = act.filter((x) => x !== a && Math.hypot(x.x - a.x, x.y - a.y) > 0.25)[0];
+          if (b) { for (const k of ['x', 'y', 'restX', 'restY']) { const tmp = a[k]; a[k] = b[k]; b[k] = tmp; } a.prev = [a.x, a.y]; b.prev = [b.x, b.y]; a.hist = [[a.x, a.y]]; b.hist = [[b.x, b.y]]; J.items.push({ kind, id: a.id, id2: b.id, t0: t, done: null }); J.n++; J.next = t + 14; }
+        } else J.next = t + 3;
+      }
+      for (const it of J.items) if (it.done === null) {
+        if (it.kind === 'phantom') { if (T.tracks[it.id].status !== 'active') it.done = t - it.t0; }
+        else { const A = T.tracks[it.id], B = T.tracks[it.id2], ta = sim.world.balls[it.id], tb = sim.world.balls[it.id2]; if (A.status === 'active' && B.status === 'active' && Math.hypot(A.x - ta.x, A.y - ta.y) < rr && Math.hypot(B.x - tb.x, B.y - tb.y) < rr) it.done = t - it.t0; }
+      }
+    }
     for (const e of o.events) if (e.type === 'disturbed') dists.push({ t, id: e.id, from: e.from, to: e.to });
     if (q.has('debug') && t > P('d0', 0.6) && t < P('d1', 1.3)) { const c = pipe.tracker.tracks[0], tb = sim.world.balls[0]; const dd = o.dets.filter((d) => Math.hypot(d.x - tb.x, d.y - tb.y) < 0.06); dbgTrk.push(`T ${t.toFixed(2)} cue trk(${(c.x*1000).toFixed(1)},${(c.y*1000).toFixed(1)}) rest=${c.rest} miss=${c.missing} sv=${Math.hypot(c.svx,c.svy).toFixed(2)} truth(${(tb.x*1000).toFixed(1)},${(tb.y*1000).toFixed(1)}) dets near: ${dd.map((d) => '(' + (d.x*1000).toFixed(1) + ',' + (d.y*1000).toFixed(1) + ' ' + d.cov.toFixed(2) + ')').join(' ')} state=${sim.state}`); }
     if (q.has('debug')) { for (const e of o.events) if (e.type !== 'shotEnd') dbgTrk.push(`T ${t.toFixed(2)} trk ${e.type} ${e.a ?? e.id ?? ''} ${e.b ?? ''} (evt t=${(e.t ?? 0).toFixed(2)})${e.type === 'pot' ? ` at (${(e.x*1000).toFixed(0)},${(e.y*1000).toFixed(0)}) speed ${e.speed.toFixed(2)} missing ${e.missing} state=${sim.state}` : ''}`); for (const e of sim.world.events) if (e._seen !== 1) { e._seen = 1; dbgTrk.push(`T ${t.toFixed(2)} TRUTH ${e.type} ${e.a ?? e.id} ${e.b ?? ''} (t=${(e.t).toFixed(2)}, v=${(e.v||0).toFixed(2)})`); } }
@@ -232,6 +252,8 @@ async function integration() {
   say(`   spurious detections ${(M.extra / M.frames).toFixed(3)} per frame`);
   if (M.disp) { const D = M.disp, p = (k) => pct(k[0], k[1]); say('-- what is drawn: old (solid only while the track is currently seen) vs table model, ball shown at the right place'); say(`   at rest   old ${p(D.old.rest)}   model ${p(D.mod.rest)}`); say(`   moving    old ${p(D.old.move)}   model ${p(D.mod.move)}`); say(`   hidden    old ${p(D.old.occl)}   model ${p(D.mod.occl)}`); say(`   rest position error mm: old ${stats(D.errOld)} | model ${stats(D.errMod)}`); say(`   potted balls still drawn by the model: ${D.phantom} ball-frames (${(D.phantom / D.shownFrames).toFixed(3)} per frame)`); }
   if (M.fq && M.fq.n) { const F = M.fq; say('-- forecast: predicted resting spot of each moving ball vs where it really stopped (mm), by how far ahead the forecast looked'); for (const k of Object.keys(F.bins)) if (F.bins[k].length) say(`   ${k.padEnd(7)} ${stats(F.bins[k])}`); say(`   pots predicted (single run): right ${F.tp}, wrong ${F.fp}, missed ${F.fn}`); if (F.en) { for (const k of Object.keys(F.en.bins)) if (F.en.bins[k].length) say(`   ensemble ${k.padEnd(7)} ${stats(F.en.bins[k])}`); say(`   pots predicted (ensemble >=50%): right ${F.en.tp}, wrong ${F.en.fp}, missed ${F.en.fn}`); say(`   pot probability calibration (said 0-25/25-50/50-75/75-100% -> actually potted): ${F.en.calib.map((c) => c[1] ? Math.round(100 * c[0] / c[1]) + '% of ' + c[1] : '-').join(' | ')}`); } }
+  if (pipe.fitter) { const fr = pipe.fitter.result(), tp = window.__tp || { a: 0.085, b: 0.04, E: 0.65 }; say(`-- table calibration (physics fitted from the tracked motion)\n   true  a=${tp.a} b=${tp.b} E=${tp.E}\n   fit   a=${fr.a.toFixed(3)} E=${fr.E.toFixed(2)}   from ${fr.nDecel} straight legs, ${fr.nBounce} cushion bounces (decel ${fr.okDecel ? 'ok' : 'too little data'}, bounce ${fr.okBounce ? 'ok' : 'too little data'})`); }
+  if (window.__inj) { const items = window.__inj.items, rep = (k) => { const a = items.filter((i) => i.kind === k), d = a.filter((i) => i.done !== null); return `${k}: injected ${a.length}, repaired ${d.length}${d.length ? ` (took ${d.map((i) => i.done.toFixed(1)).join('s, ')}s)` : ''}`; }; say(`-- table audit (faults injected into the tracker at rest)\n   ${rep('phantom')}\n   ${rep('swap')}\n   audit actions: ${pipe.audit.actions.map((a) => a.kind).join(', ') || 'none'}`); }
   say(`   position error mm, rest:   ${stats(M.errRest)}`);
   say(`   position error mm, moving: ${stats(M.errMove)}`);
   say(`   track identity correct: rest ${pct(M.idRest[0], M.idRest[1])}, moving ${pct(M.idMove[0], M.idMove[1])}`);

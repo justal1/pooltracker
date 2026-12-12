@@ -1,6 +1,6 @@
 // Multi-ball tracker: identity-preserving assignment, rest locking, collision / rail / pocket detection,
 // and shot segmentation. Positions are in metres in table coordinates.
-import { hungarian, closestApproach, clamp, straighten, hueDist } from './geometry.js';
+import { hungarian, closestApproach, clamp, straighten, straightenEvents, hueDist } from './geometry.js';
 import { BALL_R } from './ballset.js';
 import { buildShotRecord } from './rules.js';
 
@@ -19,6 +19,7 @@ const learn = (tr, f) => {                    // each ball remembers how it actu
 /** A clearly coloured (cream) cue ball cannot be a ball of a far-off hue, however well the positions line up: at a collision the two merge and the cue's track would grab the object ball. Cue only: on a full rack, motion blur shifts hues enough to veto real matches. */
 const colourClash = (tr, d) => !!(tr.id === 0 && tr.app && d.feat && Math.min(tr.app.chroma, d.feat.chroma) > 0.25 && hueDist(tr.app.hue, d.feat.hue) > 60);
 const sim = (tr, d) => Math.max(d.scores[tr.id], tr.app ? Math.exp(-featDist(tr.app, d.feat) / 0.22) : 0);
+export const trackSim = sim;
 
 const REST_EPS = 0.0022;      // ~0.7 px: below this a resting ball is considered unmoved
 const MOVE_EPS = 0.004;       // ~1.3 px displacement from the rest spot starts motion
@@ -53,6 +54,8 @@ export class Tracker {
   /** Assign identities from the first detections (e.g. a freshly racked table). */
   init(dets, t = 0, pin8 = -1) {
     this.reset(); this.cuePinned = -1;
+    // a calibrated ball set: how each ball of THIS set looked when it was taught counts as much as the textbook colours
+    if (this.priorApp) for (const d of dets) { if (!d.feat) continue; const sc = Float32Array.from(d.scores); for (const id in this.priorApp) sc[id] = Math.max(sc[id], Math.exp(-featDist(this.priorApp[id], d.feat) / 0.22)); d.scores = sc; }
     const ids = 16, cost = [];
     // at the rack the cue ball is the white ball that is NOT part of the cluster (a stripe seen pole-on can look just as white)
     const crowded = dets.map((d) => dets.filter((o) => o !== d && Math.hypot(o.x - d.x, o.y - d.y) < 3.4 * this.r).length >= 3);
@@ -118,6 +121,13 @@ export class Tracker {
     }
     this.t = t; this.started = true;
     return out;
+  }
+
+  /** The path ball `id` took this shot, as straight legs with corners only where an event (ball contact, cushion, pot) puts them. */
+  trailFor(id, events = this.shot && this.shot.events) {
+    const pts = this.trails[id]; if (!pts || pts.length < 2) return [];
+    const ev = (events || []).filter((e) => e.id === id || e.a === id || e.b === id).map((e) => e.t);
+    return straightenEvents(pts, ev);
   }
 
   gate(tr, dt) {
@@ -190,7 +200,9 @@ export class Tracker {
       if (fgProbe) {
         const sp = Math.hypot(tr.svx, tr.svy);
         const ax = tr.x + (sp > 0.05 ? tr.svx / sp * this.r * 1.2 : 0), ay = tr.y + (sp > 0.05 ? tr.svy / sp * this.r * 1.2 : 0);
-        if (fgProbe(tr.x, tr.y, this.r * 0.7) > 0.5 || fgProbe(ax, ay, this.r * 0.7) > 0.5) { tr.occluded = true; tr.clearN = 0; }
+        // the pocket mouth is dark, which reads as "something there": near a pocket it cannot count as a hand or arm hiding the ball
+        const inMouth = (x, y) => this.pockets.some(([px, py]) => Math.hypot(x - px, y - py) < 0.11);
+        if ((!inMouth(tr.x, tr.y) && fgProbe(tr.x, tr.y, this.r * 0.7) > 0.5) || (!inMouth(ax, ay) && fgProbe(ax, ay, this.r * 0.7) > 0.5)) { tr.occluded = true; tr.clearN = 0; }
         else if (tr.occluded && ++tr.clearN >= 4) tr.occluded = false;   // whatever hid it has moved away and it is not there
       }
       if (tr.occluded || tr.rest || tr.missing < POT_CONFIRM) continue;
@@ -257,7 +269,7 @@ export class Tracker {
       const [px, py] = this.pockets[k], corner = k % 3 !== 1;
       const reach = corner ? 0.095 : 0.085;
       const direct = Math.hypot(tr.x - px, tr.y - py);
-      let score = direct < 0.075 ? direct : 1e9;
+      let score = direct < (tr.missing >= 30 ? 0.075 : 0.075) ? direct : 1e9;
       if (sp > 0.2) {
         const ca = closestApproach(tr.x, tr.y, tr.svx, tr.svy, px, py, 0, 0, 0.8);
         if (ca.d < reach) score = Math.min(score, ca.d + 0.001);
@@ -357,6 +369,16 @@ export class Tracker {
     delete this.anchor[i]; delete this.anchor[j]; this.reanchor = true;
   }
 
+  /** Table audit: put ball `id` where a settled detection really is (it moved while it could not be seen). */
+  auditMove(id, c, t) {
+    const tr = this.tracks[id]; Object.assign(tr, { status: 'active', x: c.x, y: c.y, restX: c.x, restY: c.y, rest: true, svx: 0, svy: 0, rv: [0, 0], rvPrev: [0, 0], prev: [c.x, c.y], hist: [[c.x, c.y]], missing: 0, lastT: t });
+    if (c.feat) tr.app = { ...c.feat }; delete this.anchor[id]; this.reanchor = true;
+  }
+  /** Table audit: nothing is there (bare cloth, table clear): the ball is not on the table. Not a pot: no pocket saw it. */
+  auditRemove(id) { const tr = this.tracks[id]; tr.status = 'absent'; tr.missing = 0; tr.rest = true; tr.audited = true; delete this.anchor[id]; this.reanchor = true; }
+  /** Table audit: two balls are plainly the wrong way round. Swap who is where, and re-learn how each looks. */
+  auditSwap(i, j, ci, cj) { this.swapTracks(i, j); const a = this.tracks[i], b = this.tracks[j]; if (ci && ci.feat) a.app = { ...ci.feat }; if (cj && cj.feat) b.app = { ...cj.feat }; }
+
   /** A ball resting in a pocket mouth is half hidden by the jaws and flickers in and out; its events are not trustworthy. */
   inJaws(tr) { return this.pockets.some(([px, py]) => Math.hypot(tr.x - px, tr.y - py) < 0.1); }
 
@@ -414,14 +436,14 @@ export class Tracker {
     if (!this.shot) return;
     for (const tr of moving) {
       const sp = Math.hypot(tr.svx, tr.svy); if (sp > this.shot.maxSpeed) this.shot.maxSpeed = sp;
-      (this.trails[tr.id] ||= []).push([tr.x, tr.y]);
+      if (tr.missing === 0) (this.trails[tr.id] ||= []).push([tr.x, tr.y, t]);       // only where the ball was actually seen: coasting guesses are not evidence
     }
     if (moving.length) this.shot.stillT = 0; else this.shot.stillT += dt;
     if (this.shot.stillT >= this.endHold) {
       const rec = buildShotRecord(this.shot.events, this.shot.isBreak);
       rec.maxSpeed = this.shot.maxSpeed; rec.duration = t - this.shot.t0; rec.id = this.shot.id;
       rec.start = this.shot.start; rec.end = {}; for (const tr of this.tracks) rec.end[tr.id] = tr.status === 'active' ? [tr.x, tr.y] : null;
-      rec.trails = {}; for (const id in this.trails) if (this.trails[id].length > 1) rec.trails[id] = straighten(this.trails[id], 0.012);   // balls roll straight between contacts: drop the detection wobble
+      rec.trails = {}; for (const id in this.trails) if (this.trails[id].length > 1) rec.trails[id] = this.trailFor(+id, this.shot.events);   // balls roll straight between contacts: drop the detection wobble
       this.lastShot = rec;
       events.push({ type: 'shotEnd', t, rec });
       this.shot = null; this.breakPending = false;

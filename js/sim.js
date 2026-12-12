@@ -13,8 +13,11 @@ export const TABLES = {
 /** Rolling deceleration (m/s^2) at speed s: cloth friction plus a little speed-dependent drag. Shared so the model can coast the same way. */
 export const rollDecel = (s) => 0.15 + 0.35 * s;
 /** Physics measured from the real overhead clips: balls decelerate at about 0.08 m/s^2 (the simulator default is 3x stickier) and cushions return about 0.65 of the speed. */
-export const REAL_PHYSICS = { decel: (s) => 0.085 + 0.04 * s, E: 0.65 };
+export const REAL_PHYSICS = { a: 0.07, b: 0.04, E: 0.62, decel(s) { return this.a + this.b * s; } };
+/** Use a table's calibrated numbers (rolling deceleration a + b*speed in m/s^2, and cushion restitution E) everywhere at once. */
+export function setPhysics(p) { if (p && p.a > 0) REAL_PHYSICS.a = p.a; if (p && p.b >= 0) REAL_PHYSICS.b = p.b; if (p && p.E > 0 && p.E < 1) REAL_PHYSICS.E = p.E; }
 export const SIM_PHYSICS = { decel: rollDecel, E: 0.78 };
+export const DEFAULT_PHYSICS = { a: 0.07, b: 0.04, E: 0.62 };
 export const CUSHION_W = 0.05; // width of the cushion top that is visible outside the nose line
 
 export const CM = 0.075;   // corner pocket mouth: jaw tips sit this far from the corner along each rail
