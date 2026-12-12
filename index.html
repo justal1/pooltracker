@@ -25,6 +25,13 @@
     <span class="chip" id="chCal">table <b>–</b></span>
     <span class="chip hide" id="chSync">rules vs truth <b>–</b></span>
   </div>
+<nav id="botnav" aria-label="Sections">
+  <button data-sec="play" class="on"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg><span>Play</span></button>
+  <button data-sec="game"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke-width="2"/><circle cx="12" cy="12" r="3.2"/></svg><span>Game</span></button>
+  <button data-sec="table"><svg viewBox="0 0 24 24"><path d="M12 3v5M12 16v5M3 12h5M16 12h5" stroke-width="2" fill="none"/><circle cx="12" cy="12" r="3" fill="none" stroke-width="2"/></svg><span>Table</span></button>
+  <button data-sec="people"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.6"/><path d="M4.5 20c.8-4 4-6 7.5-6s6.700 2 7.500 6z"/></svg><span>Players</span></button>
+  <button data-sec="more"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10" stroke-width="2" fill="none"/><circle cx="16" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></svg><span>Settings</span></button>
+</nav>
 </header>
 
 <main>
@@ -228,18 +235,11 @@
     </section>
   </div>
 </main>
-<nav id="botnav" aria-label="Sections">
-  <button data-sec="play" class="on"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg><span>Play</span></button>
-  <button data-sec="game"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke-width="2"/><circle cx="12" cy="12" r="3.2"/></svg><span>Game</span></button>
-  <button data-sec="table"><svg viewBox="0 0 24 24"><path d="M12 3v5M12 16v5M3 12h5M16 12h5" stroke-width="2" fill="none"/><circle cx="12" cy="12" r="3" fill="none" stroke-width="2"/></svg><span>Table</span></button>
-  <button data-sec="people"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.6"/><path d="M4.5 20c.8-4 4-6 7.5-6s6.700 2 7.500 6z"/></svg><span>Players</span></button>
-  <button data-sec="more"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10" stroke-width="2" fill="none"/><circle cx="16" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></svg><span>Settings</span></button>
-</nav>
 <div class="wide"><section class="panel" id="profView" hidden>
   <h2>Player profiles <span class="sp"></span><button class="btn sm" id="profClose">Close</button></h2>
   <div id="profBody"></div>
 </section></div>
 <footer>Pool Tracker · open source · <a href="test.html">self-test</a></footer>
-<script type="module" src="js/app.js"></script>
+<script type="module" src="js/app.js?v=7"></script>
 </body>
 </html>

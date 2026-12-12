@@ -166,14 +166,14 @@ button.btn.big { width: 100%; min-height: 52px; font-size: 17px; border-radius: 
 
 /* ================================================================== phone layout */
 @media (max-width: 760px) {
-  body { padding-bottom: calc(74px + env(safe-area-inset-bottom)); }
+  body { padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
   main { padding: 8px; gap: 8px; }
   .col { gap: 10px; }
   header { padding: 8px 10px; gap: 6px 10px; }
-  header h1 { font-size: 17px; }
-  .tabs { width: 100%; }
-  .tabs button { flex: 1; padding: 9px 6px; font-size: 14px; }
-  .chips { margin-left: 0; width: 100%; overflow-x: auto; flex-wrap: nowrap; padding-bottom: 2px; -webkit-overflow-scrolling: touch; }
+  header h1 { font-size: 17px; flex: none; }
+  .tabs { flex: 1; min-width: 0; }
+  .tabs button { flex: 1; padding: 8px 4px; font-size: 13px; white-space: nowrap; }
+  .chips { display: none; }          /* status lives in the guide card / status strip on a phone */
   /* one section at a time, chosen from the bottom bar */
   main [data-sec] { display: none !important; }
   body[data-sec="play"] main [data-sec="play"], body[data-sec="game"] main [data-sec="game"], body[data-sec="table"] main [data-sec="table"],
@@ -191,11 +191,11 @@ button.btn.big { width: 100%; min-height: 52px; font-size: 17px; border-radius: 
   .mvseg button.on { background: var(--felt); color: #04140c; }
   .panel h2 { padding: 10px 12px; }
   .pad { padding: 10px 12px; }
-  /* bottom navigation */
-  #botnav { display: flex !important; position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; background: rgba(13,20,17,.96); border-top: 1px solid var(--line); padding: 6px 4px calc(6px + env(safe-area-inset-bottom)); backdrop-filter: blur(8px); }
-  #botnav button { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px; background: none; border: 0; color: var(--dim); font: inherit; font-size: 11px; padding: 6px 2px; min-height: 52px; border-radius: 10px; }
-  #botnav button svg { width: 24px; height: 24px; fill: currentColor; stroke: currentColor; }
-  #botnav button.on { color: var(--accent); background: rgba(47,158,106,.14); }
+  /* section menu: a row at the top of the sticky header */
+  #botnav { display: flex !important; width: 100%; gap: 2px; margin-top: 2px; }
+  #botnav button { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 1px; background: none; border: 0; color: var(--dim); font: inherit; font-size: 11px; padding: 4px 2px; min-height: 46px; border-radius: 10px; }
+  #botnav button svg { width: 22px; height: 22px; fill: currentColor; stroke: currentColor; }
+  #botnav button.on { color: var(--accent); background: rgba(47,158,106,.16); }
   /* touch-sized controls (16px inputs also stop iOS zooming in on focus) */
   button.btn, select, input[type=text], input[type=number] { min-height: 44px; font-size: 16px; }
   button.btn.sm { min-height: 40px; font-size: 14px; padding: 6px 12px; }
