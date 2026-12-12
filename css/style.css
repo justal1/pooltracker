@@ -207,3 +207,6 @@ button.btn.big { width: 100%; min-height: 52px; font-size: 17px; border-radius: 
   .zoomSeg button, .seg button { min-height: 44px; }
   #log { max-height: 38vh; }
 }
+
+#bugFab { position: fixed; right: 12px; bottom: calc(14px + env(safe-area-inset-bottom)); z-index: 18; width: 46px; height: 46px; border-radius: 50%; border: 1px solid var(--line); background: rgba(25,40,33,.92); color: var(--warn); font-size: 22px; line-height: 1; cursor: pointer; box-shadow: 0 2px 10px rgba(0,0,0,.45); display: none; }
+body.tracking #bugFab { display: block; }

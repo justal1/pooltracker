@@ -226,6 +226,19 @@
       <p class="hint">The simulator knows where every ball really is, so this panel scores the vision pipeline live.</p></div>
     </section>
 
+    <section class="panel" data-sec="more" id="bugPanel">
+      <h2>Report a problem</h2>
+      <div class="pad">
+        <p class="hint" style="margin-top:0">Something looked wrong? Tap <b>Flag a problem</b> straight after it happens. The app saves the last ~25 seconds of what the camera saw, plus what it believed was where, into one file you can send over for replay. Nothing is uploaded.</p>
+        <textarea id="bugNote" rows="2" placeholder="What went wrong? (e.g. cue ball named as the 9, ghost ball near the top pocket)" style="width:100%;background:var(--panel2);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:inherit;font-size:16px"></textarea>
+        <div class="controls" style="margin-top:8px">
+          <button class="btn pri" id="bugSave">&#9873; Flag a problem</button>
+          <label><input type="checkbox" id="bugOn" checked> Keep the last 25 s ready</label>
+        </div>
+        <div class="hint" id="bugStatus"></div>
+      </div>
+    </section>
+
     <section class="panel" data-sec="more">
       <h2>How it works</h2>
       <div class="pad hint" style="margin:0">
@@ -240,6 +253,7 @@
   <div id="profBody"></div>
 </section></div>
 <footer>Pool Tracker · open source · <a href="test.html">self-test</a></footer>
+<button id="bugFab" title="Flag a problem: saves the last 25 s for replay" aria-label="Flag a problem">&#9873;</button>
 <script type="module" src="js/app.js?v=7"></script>
 </body>
 </html>

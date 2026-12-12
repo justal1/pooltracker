@@ -1,4 +1,5 @@
 // UI wiring: sources (simulator / camera / video file), calibration handles, twin view, game panel.
+import { BugCapture } from './bugcap.js';
 import { SimGame, TABLES, REAL_PHYSICS, setPhysics } from './sim.js';
 import { profiles, learnBalls, scaleCheck } from './calib.js';
 import { SimCamera } from './render.js';
@@ -34,6 +35,8 @@ const S = {
 };
 const raw = $('raw'), top = $('top'), rctx = raw.getContext('2d'), tctx = top.getContext('2d');
 const CLIP = new ClipRecorder(raw, top);
+const BUG = new BugCapture();
+const APP_VERSION = 'v7';
 S.capCtx = S.capCanvas.getContext('2d', { willReadFrequently: true });
 
 // ------------------------------------------------------------------------------------------ setup
@@ -292,6 +295,7 @@ function loop(now) {
   S.last = now;
   draw();
   CLIP.tick(now);
+  if (S.pipe && S.pipe.started) BUG.tick(now, S.img, bugSnap);
   if (now - S.fpsT > 1000) { S.fps = S.fpsN * 1000 / (now - S.fpsT); S.fpsN = 0; S.fpsT = now; }
   if (++S.uiTick % 6 === 0) updateUI(now);
 }
@@ -728,6 +732,7 @@ function renderProfiles() {
 }
 
 function updateUI(now) {
+  document.body.classList.toggle('tracking', !!(S.pipe && S.pipe.started));
   const pipe = S.pipe, tr = pipe.tracker;
   $('chFps').innerHTML = `fps <b>${S.fps.toFixed(0)}</b> · ${S.procMs.toFixed(0)} ms`;
   const n = tr.tracks.filter((t) => t.status === 'active').length, vis = tr.tracks.filter((t) => t.status === 'active' && t.missing === 0).length;
@@ -798,6 +803,35 @@ async function saveClip(t0, t1, tag, caption) {
     download(clipName(out.ext, tag), out.blob); flash(`Saved ${tag} (${(out.blob.size / 1e6).toFixed(1)} MB ${out.ext.toUpperCase()})`);
   } catch (e) { flash('Could not save clip: ' + e.message); } finally { S.clipBusy = false; }
 }
+// ---------------------------------------------------------------------------------------------- problem reports
+function bugSnap() {
+  const p = S.pipe, tk = p.tracker.tracks, r = (v) => Math.round(v * 1000) / 1000;
+  return { sh: p.tracker.shot ? 1 : 0, tr: tk.map((t) => [t.id, r(t.x), r(t.y), t.status[0], t.missing, t.rest ? 1 : 0, t.unsure ? 1 : 0]) };
+}
+async function saveReport() {
+  const p = S.pipe; if (!p || BUG.frames.length < 3) { flash('Nothing recorded yet: start tracking first.'); $('bugStatus').textContent = 'Nothing recorded yet. Start tracking, play a bit, then flag again.'; return; }
+  const note = $('bugNote').value.trim(), v = p.vision;
+  $('bugStatus').textContent = 'Packing…';
+  const meta = { app: APP_VERSION, created: new Date().toISOString(), note, mode: S.mode, table: S.table, quality: S.quality, cushion: v.cushion, quad: v.quad || null,
+    physics: { a: REAL_PHYSICS.a, b: REAL_PHYSICS.b, E: REAL_PHYSICS.E }, imgW: S.img && S.img.width, imgH: S.img && S.img.height,
+    started: p.started, banner: ($('banner').textContent || '').trim(), log: p.log.slice(-80), profile: (JSON.parse(localStorage.getItem('pb.table.active') || 'null')) };
+  const blob = await BUG.bundle(meta); if (!blob) { $('bugStatus').textContent = 'Not enough frames yet.'; return; }
+  const name = `pooltracker-report-${new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19)}.zip`, file = new File([blob], name, { type: 'application/zip' });
+  const mb = (blob.size / 1e6).toFixed(1);
+  if (navigator.canShare && navigator.canShare({ files: [file] })) { try { await navigator.share({ files: [file], title: 'PocketBilliards problem report' }); $('bugStatus').textContent = `Shared (${mb} MB).`; return; } catch (e) { if (e.name === 'AbortError') { $('bugStatus').textContent = 'Cancelled.'; return; } } }
+  download(name, blob); $('bugStatus').textContent = `Saved ${name} (${mb} MB).`; flash(`Report saved (${mb} MB)`);
+}
+function wireBug() {
+  if (new URLSearchParams(location.search).has('bugtest')) setTimeout(async () => {        // self-test: fake a 3 s buffer, bundle it, expose the zip
+    const im = S.img; for (let i = 0; i < 30; i++) { BUG.lastImg = null; BUG.lastT = 0; BUG.tick(1000 + i * 100, new ImageData(new Uint8ClampedArray(im.data), im.width, im.height), bugSnap); await new Promise((r) => setTimeout(r, 40)); }
+    await new Promise((r) => setTimeout(r, 400));
+    const blob = await BUG.bundle({ app: 'test', note: 'selftest' }), u8 = new Uint8Array(await blob.arrayBuffer()); let bin = ''; for (let i = 0; i < u8.length; i += 8192) bin += String.fromCharCode(...u8.subarray(i, i + 8192));
+    const pre = document.createElement('pre'); pre.id = 'bugzip'; pre.textContent = btoa(bin); document.body.appendChild(pre);
+  }, 2500);
+  $('bugSave').onclick = saveReport; $('bugFab').onclick = saveReport;
+  $('bugOn').onchange = () => { BUG.enabled = $('bugOn').checked; if (!BUG.enabled) BUG.clear(); };
+}
+
 function wireClips() {
   $('clipLayout').onchange = () => { if (!CLIP.setLayout($('clipLayout').value)) { $('clipLayout').value = CLIP.layout; flash('Stop the recording first'); } };
   $('clipBuf').onchange = () => { CLIP.enabled = $('clipBuf').checked; if (!CLIP.enabled) { CLIP.frames = []; CLIP.bytes = 0; } };
@@ -814,7 +848,9 @@ function wireClips() {
   };
   if (!window.MediaRecorder) { for (const id of ['clipShot', 'clip10', 'clip20', 'clipLive']) $(id).disabled = true; $('clipStatus').textContent = 'This browser cannot record video.'; }
 }
+function bugStatusText() { const e = $('bugStatus'); if (e && !e.textContent.startsWith('Saved') && !e.textContent.startsWith('Shared')) e.textContent = BUG.enabled ? `Ready: ${BUG.seconds.toFixed(0)} s buffered (${(BUG.bytes / 1e6).toFixed(0)} MB).` : 'Buffer off.'; }
 function clipStatus() {
+  bugStatusText();
   if (S.clipBusy || !window.MediaRecorder) return;
   const live = CLIP.live ? `Recording session: ${((performance.now() - CLIP.liveT0) / 1000).toFixed(0)} s. ` : '';
   $('clipStatus').textContent = live + (CLIP.enabled ? `Buffer holds ${CLIP.seconds.toFixed(0)} s (${(CLIP.bytes / 1e6).toFixed(0)} MB). Clips are made in your browser and never uploaded.` : 'Replay buffer is off, so only live recording is available.');
@@ -954,7 +990,7 @@ function wireNav() {
 }
 
 function wire() {
-  wireNav(); wireCal(); wireProfiles(); wireMoved(); wireDrill(); wireClips();
+  wireNav(); wireBug(); wireCal(); wireProfiles(); wireMoved(); wireDrill(); wireClips();
   document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
   document.querySelectorAll('#viewSeg button').forEach((b) => b.addEventListener('click', () => { S.view = b.dataset.v; document.querySelectorAll('#viewSeg button').forEach((x) => x.classList.toggle('on', x === b)); }));
   $('btnAuto').onclick = autoDetect;
