@@ -243,3 +243,31 @@ export function straightenEvents(pts, evTimes, eps = 0.03) {
   return fitLegs(pts, idx, 0.05, 0.08);
 }
 
+
+
+/** Reduce a convex polygon to 4 sides by repeatedly dropping the edge whose removal adds the least area (neighbouring edges are extended
+ *  until they meet). The result circumscribes the hull, so for a table seen in perspective it is the four cushion lines, whatever the tilt.
+ *  Returns 4 points in the hull's winding order, or null. */
+export function quadFromHull(hull) {
+  let P = hull.slice(); if (P.length < 4) return null;
+  const inter = (a, b, c, d) => {                       // line a->b with line c->d
+    const r = [b[0] - a[0], b[1] - a[1]], s = [d[0] - c[0], d[1] - c[1]], den = r[0] * s[1] - r[1] * s[0];
+    if (Math.abs(den) < 1e-9) return null;
+    const t = ((c[0] - a[0]) * s[1] - (c[1] - a[1]) * s[0]) / den; return [a[0] + t * r[0], a[1] + t * r[1]];
+  };
+  while (P.length > 4) {
+    const n = P.length; let bi = -1, ba = Infinity, bx = null;
+    for (let i = 0; i < n; i++) {
+      const p0 = P[(i - 1 + n) % n], p1 = P[i], p2 = P[(i + 1) % n], p3 = P[(i + 2) % n];
+      const X = inter(p0, p1, p3, p2); if (!X) continue;
+      // the new corner must lie beyond the dropped edge (outside), otherwise the polygon would fold in
+      const cr = (p2[0] - p1[0]) * (X[1] - p1[1]) - (p2[1] - p1[1]) * (X[0] - p1[0]);
+      const orient = Math.sign(P.reduce((s, q, k) => { const r = P[(k + 1) % n]; return s + (q[0] * r[1] - r[0] * q[1]); }, 0)) || 1;
+      if (cr * orient > 0) continue;
+      const area = Math.abs(cr) / 2; if (area < ba) { ba = area; bi = i; bx = X; }
+    }
+    if (bi < 0) return null;
+    const j = (bi + 1) % n; const Q = []; for (let k = 0; k < n; k++) { if (k === bi) Q.push(bx); else if (k !== j) Q.push(P[k]); } P = Q;
+  }
+  return P;
+}

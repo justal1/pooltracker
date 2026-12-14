@@ -61,6 +61,7 @@
         <div class="controls" id="ctlCommon">
           <button class="btn pri" id="btnStart" title="Identify every ball by colour and start a new game">Start / re-rack</button>
           <label>Table <select id="selTable"><option value="9ft">9 ft</option><option value="8ft">8 ft</option><option value="7ft" selected>7 ft</option><option value="6ft">6 ft</option></select></label>
+          <label title="Spots and stripes, or UK reds and yellows. Auto looks at the balls when you press Start.">Balls <select id="selSet"><option value="auto">Auto</option><option value="us">Spots &amp; stripes</option><option value="uk">Reds &amp; yellows</option></select></label>
           <label>Quality <select id="selQuality"><option value="560">Fast (phones)</option><option value="680">Balanced</option><option value="800" selected>Full</option></select></label>
           <label title="Width of the cushion top between the cloth edge and the nose line, used by auto-detect">Cushion <input type="number" id="numCushion" value="50" min="0" max="120" step="1" style="width:64px"> mm</label>
         </div>
@@ -95,6 +96,7 @@
           <input type="file" id="fileVid" accept="video/*">
           <button class="btn" id="btnVidPlay">Play / pause</button>
         </div>
+        <div class="controls camonly vidonly hide" style="margin-top:10px"><label title="Helps when white balls sit on pale cloth: darkens the cloth so the balls stand out">Contrast <select id="selEnh"><option value="off">Off</option><option value="auto">Auto</option><option value="strong">Strong</option></select></label></div>
         <p class="hint camonly vidonly hide" id="camHint">Mount the phone or camera directly above the table, looking straight down, so all four cushions are in view. Good even lighting helps. Press <b>Auto-detect table</b>, nudge the green corner handles onto the cushion noses if needed, set the balls out, then <b>Start / re-rack</b>.</p>
         <video id="vid" playsinline muted autoplay style="position:absolute;width:2px;height:2px;opacity:0;pointer-events:none"></video>
       </div>
@@ -103,6 +105,8 @@
     <section class="panel camonly hide" id="camControls" data-sec="play">
       <h2>Camera</h2>
       <div class="pad">
+        <div class="controls" style="margin-bottom:8px"><label title="Helps when white balls sit on pale cloth: darkens the cloth so the balls stand out">Contrast <select id="selEnh2"><option value="off">Off</option><option value="auto">Auto</option><option value="strong">Strong</option></select></label>
+          <button class="btn sm" id="btnEmpty" title="Do this with no balls on the table: the app then judges every frame against this picture of the bare cloth">Capture empty table</button><span class="dim" id="emptyMsg"></span></div>
         <div class="controls camonly hide" style="margin-top:10px">
           <button class="btn pri" id="btnCam">Start camera</button>
           <select id="selCam" class="hide"></select>
@@ -254,6 +258,6 @@
 </section></div>
 <footer>Pool Tracker · open source · <a href="test.html">self-test</a></footer>
 <button id="bugFab" title="Flag a problem: saves the last 25 s for replay" aria-label="Flag a problem">&#9873;</button>
-<script type="module" src="js/app.js?v=7"></script>
+<script type="module" src="js/app.js?v=8"></script>
 </body>
 </html>

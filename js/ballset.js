@@ -46,3 +46,18 @@ export function ballCss(id) {
   const c = BALLS[id].color;
   return `rgb(${c[0]},${c[1]},${c[2]})`;
 }
+
+
+// ------------------------------------------------------------------------------------------------ ball sets
+// 'us' = spots and stripes (1-7 solids, 9-15 stripes); 'uk' = reds and yellows (7 reds count as ids 1-7, 7 yellows as 9-15). The rules
+// engine only cares which group a ball belongs to, so the UK set reuses the same ids; reds within a group are interchangeable.
+export const BALLSET = { name: 'us' };
+const US_COLORS = BALLS.map((b) => b.color);
+export function setBallSet(name) {
+  BALLSET.name = name === 'uk' ? 'uk' : 'us';
+  for (const b of BALLS) {
+    b.plain = false; b.color = US_COLORS[b.id];
+    if (BALLSET.name === 'uk' && b.id !== 0 && b.id !== 8) { b.color = b.id < 8 ? [200, 28, 48] : [244, 206, 60]; b.plain = true; }
+  }
+  if (typeof document !== 'undefined') document.documentElement.classList.toggle('ukset', BALLSET.name === 'uk');
+}

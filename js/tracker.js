@@ -1,7 +1,8 @@
 // Multi-ball tracker: identity-preserving assignment, rest locking, collision / rail / pocket detection,
 // and shot segmentation. Positions are in metres in table coordinates.
 import { hungarian, closestApproach, clamp, straighten, straightenEvents, hueDist } from './geometry.js';
-import { BALL_R } from './ballset.js';
+import { BALL_R, BALLSET } from './ballset.js';
+import { classify } from './vision.js';
 import { buildShotRecord } from './rules.js';
 
 // how different two balls look, from the colour features the vision stage already computes (0 = same, ~1 = very different)
@@ -12,13 +13,20 @@ function featDist(a, b) {
 }
 const learn = (tr, f) => {                    // each ball remembers how it actually looks, so tracking works with any ball set and lighting
   if (!tr.app) { tr.app = { ...f }; return; }
-  const k = 0.12, a = tr.app; a.white += k * (f.white - a.white); a.dark += k * (f.dark - a.dark); a.chroma += k * (f.chroma - a.chroma);
+  const k = 0.12, a = tr.app; if (f.cream !== undefined) a.cream = a.cream === undefined ? f.cream : a.cream + 0.06 * (f.cream - a.cream); a.white += k * (f.white - a.white); a.dark += k * (f.dark - a.dark); a.chroma += k * (f.chroma - a.chroma);
   let dh = f.hue - a.hue; if (dh > 180) dh -= 360; if (dh < -180) dh += 360; if (Math.min(a.chroma, f.chroma) > 0.15) a.hue = (a.hue + k * dh + 360) % 360;
 };
 /** Appearance match 0..1 for this track against this detection: the better of "looks like the textbook ball" and "looks like itself a moment ago". */
 /** A clearly coloured (cream) cue ball cannot be a ball of a far-off hue, however well the positions line up: at a collision the two merge and the cue's track would grab the object ball. Cue only: on a full rack, motion blur shifts hues enough to veto real matches. */
 const colourClash = (tr, d) => !!(tr.id === 0 && tr.app && d.feat && Math.min(tr.app.chroma, d.feat.chroma) > 0.25 && hueDist(tr.app.hue, d.feat.hue) > 60);
-const sim = (tr, d) => Math.max(d.scores[tr.id], tr.app ? Math.exp(-featDist(tr.app, d.feat) / 0.22) : 0);
+/** UK set: the cue ball and the yellows all read as white, so the warmth of the shaded underside is what keeps them apart. A ball with no warm shade
+ *  is not the same ball as one with plenty (and vice versa), however alike they look otherwise. */
+const creamClash = (tr, d) => {
+  if (BALLSET.name !== 'uk' || !tr.app || !d.feat || tr.app.cream === undefined || d.feat.cream === undefined) return 1;
+  const a = tr.app.cream, b = d.feat.cream, lo = Math.min(a, b), hi = Math.max(a, b);
+  return lo < 0.03 && hi > 0.15 && tr.app.white > 0.6 && d.feat.white > 0.6 ? 0.15 : 1;
+};
+const sim = (tr, d) => creamClash(tr, d) * Math.max(d.scores[tr.id], tr.app ? Math.exp(-featDist(tr.app, d.feat) / 0.22) : 0);
 export const trackSim = sim;
 
 const REST_EPS = 0.0022;      // ~0.7 px: below this a resting ball is considered unmoved
@@ -136,6 +144,7 @@ export class Tracker {
   }
 
   update(dets, t, fgProbe = null) {
+    this.frameCount = (this.frameCount || 0) + 1; if (this.cand) for (const k in this.cand) if (this.frameCount - this.cand[k].seen > 3) delete this.cand[k];
     const events = [];
     if (!this.started) return events;
     let dt = t - this.t; if (!(dt > 0.004)) dt = 1 / 30; dt = Math.min(dt, 0.25);
@@ -186,6 +195,12 @@ export class Tracker {
       const missingActive = tr.status === 'active' && tr.missing >= 1;
       if ((tr.status === 'pocketed' && (k === 0 || k === 8)) || tr.status === 'absent' || missingActive) {
         if (usedDet.has(-1 - k)) return;
+        // trust the video: a ball only (re)appears once the SAME thing has sat in the SAME place for a few frames, on real image evidence.
+        // One frame of glare, a shadow or a knuckle is not a ball.
+        const cd = (this.cand ||= {}), c0 = cd[k];
+        if (c0 && Math.hypot(c0.x - d.x, c0.y - d.y) < 0.02) { c0.n++; c0.seen = this.frameCount; c0.x = d.x; c0.y = d.y; } else cd[k] = { x: d.x, y: d.y, n: 1, seen: this.frameCount };
+        if (cd[k].n < 6 || (fgProbe && fgProbe(d.x, d.y, 0.7 * this.r) < 0.3)) return;
+        delete cd[k];
         tr.status = 'active'; tr.x = d.x; tr.y = d.y; tr.restX = d.x; tr.restY = d.y; tr.rest = true; tr.svx = tr.svy = 0; tr.rv = [0, 0]; tr.rvPrev = [0, 0];
         tr.prev = [d.x, d.y]; tr.hist = [[d.x, d.y]]; tr.missing = 0; tr.lastT = t; tr.pocket = -1; tr.conf = bs;
         usedDet.add(j); usedDet.add(-1 - k);
@@ -196,7 +211,7 @@ export class Tracker {
     // missing tracks: pocketed, or just hidden? A potted ball leaves bare cloth / the pocket mouth behind;
     // a hidden one (arm, head, hand) leaves something that is not cloth where it was heading.
     for (const tr of this.tracks) {
-      if (tr.status !== 'active' || tr.missing < MISS_FRAMES) continue;
+      if (tr.status !== 'active' || tr.missing < MISS_FRAMES || this.quiet) continue;
       if (fgProbe) {
         const sp = Math.hypot(tr.svx, tr.svy);
         const ax = tr.x + (sp > 0.05 ? tr.svx / sp * this.r * 1.2 : 0), ay = tr.y + (sp > 0.05 ? tr.svy / sp * this.r * 1.2 : 0);
@@ -216,7 +231,8 @@ export class Tracker {
       }
     }
 
-    this.detectContacts(events, t, dt);
+    this.resolveCueAmbiguity(events, t);
+    if (!this.quiet || this.shot) this.detectContacts(events, t, dt);
     this.shotLogic(events, t, dt);
     this.repairIdentities(events, t);
     this.checkDisturbance(events, t);
@@ -236,11 +252,18 @@ export class Tracker {
     tr.conf = 0.8 * tr.conf + 0.2 * d.scores[tr.id];
     tr.missing = 0; tr.lastT = t; tr.occluded = false; tr.det = d;
     if (d.feat && d.cov > 0.9 && !d.synthetic) learn(tr, d.feat);
+    const spd = Math.hypot(nx - prev[0], ny - prev[1]) / (dt * gap);
+    if (this.quiet && !(tr.id === 0 && spd > 1.2)) {       // (a fast cue ball is a stroke, whatever the picture is doing)
+      // just after the view came back / the exposure settled: the picture is the truth, and nothing that happens now is a shot
+      tr.rest = true; tr.restX = nx; tr.restY = ny; tr.x = nx; tr.y = ny; tr.svx = tr.svy = 0; tr.rv = [0, 0]; tr.rvPrev = [0, 0]; tr.hist = [[nx, ny]]; tr.prev = [nx, ny];
+      return;
+    }
     if (tr.rest) {
-      if (Math.hypot(nx - tr.restX, ny - tr.restY) < MOVE_EPS) {
+      const RS = this.restScale || 1;       // noisier detections (a tilted camera) need proportionally looser still/moving thresholds
+      if (Math.hypot(nx - tr.restX, ny - tr.restY) < MOVE_EPS * RS) {
         // stay locked on the rest spot, refine it slowly
         tr.rest = true; tr.x = tr.restX; tr.y = tr.restY; tr.svx = tr.svy = 0; tr.rv = [0, 0];
-        if (Math.hypot(nx - tr.restX, ny - tr.restY) > REST_EPS) { tr.restX += (nx - tr.restX) * 0.05; tr.restY += (ny - tr.restY) * 0.05; }
+        if (Math.hypot(nx - tr.restX, ny - tr.restY) > REST_EPS * RS) { tr.restX += (nx - tr.restX) * 0.05; tr.restY += (ny - tr.restY) * 0.05; }
         tr.hist = [[nx, ny]];
         return;
       }
@@ -254,7 +277,7 @@ export class Tracker {
     const h = tr.hist;
     if (h.length >= 4) {
       let still = true;
-      for (let i = h.length - 3; i < h.length; i++) if (Math.hypot(h[i][0] - h[i - 1][0], h[i][1] - h[i - 1][1]) > REST_EPS) still = false;
+      for (let i = h.length - 3; i < h.length; i++) if (Math.hypot(h[i][0] - h[i - 1][0], h[i][1] - h[i - 1][1]) > REST_EPS * (this.restScale || 1)) still = false;
       if (still) {
         tr.rest = true; tr.restX = (h[h.length - 1][0] + h[h.length - 2][0] + h[h.length - 3][0]) / 3; tr.restY = (h[h.length - 1][1] + h[h.length - 2][1] + h[h.length - 3][1]) / 3;
         tr.x = tr.restX; tr.y = tr.restY; tr.svx = tr.svy = 0; tr.rv = [0, 0]; tr.hist = [[tr.x, tr.y]];
@@ -300,7 +323,7 @@ export class Tracker {
       const key = Math.min(A.id, B.id) * 16 + Math.max(A.id, B.id);
       if ((this.pairCool.get(key) ?? -9) > t - 0.12) continue;
       const rel = Math.hypot(A.rvPrev[0] - B.rvPrev[0], A.rvPrev[1] - B.rvPrev[1]);
-      if (!this.shot && (rel < 0.45 || this.inJaws(A) || this.inJaws(B))) continue;      // touching balls in a rack jitter under video compression; a real opening hit is fast
+      if (!this.shot && (rel < 0.45 || this.inJaws(A) || this.inJaws(B) || (rel < 1.2 && t - (this.lastCueMove ?? -99) > 1.5))) continue;      // a slow contact with nobody having struck the cue ball is jitter or a nudge, not a shot      // touching balls in a rack jitter under video compression; a real opening hit is fast
       this.pairCool.set(key, t);
       events.push({ type: 'hit', t: t - dt + ca.tau, a: A.id, b: B.id, v: rel });
       if (!this.shot) this.startShot(t, events, 'hit');
@@ -377,6 +400,22 @@ export class Tracker {
   /** Table audit: nothing is there (bare cloth, table clear): the ball is not on the table. Not a pot: no pocket saw it. */
   auditRemove(id) { const tr = this.tracks[id]; tr.status = 'absent'; tr.missing = 0; tr.rest = true; tr.audited = true; delete this.anchor[id]; this.reanchor = true; }
   /** Table audit: two balls are plainly the wrong way round. Swap who is where, and re-learn how each looks. */
+  /** UK reds-and-yellows under bright light: the cue ball and the yellows all look white, so who is the cue ball is a guess at the start.
+   *  The first white ball to move is the one the player struck: if it is not the one we called the cue, swap their identities. */
+  markCueAmbiguity(on) {
+    this.cueAmbig = null; if (!on) return;
+    const ids = this.tracks.filter((tr) => tr.status === 'active' && tr.app).filter((tr) => { const sc = classify(tr.app, 'uk'); return (sc[0] > 0.5 || sc[9] > 0.5) && sc[1] < 0.3; }).map((tr) => tr.id);
+    if (ids.length >= 2 && ids.includes(0)) this.cueAmbig = new Set(ids);
+  }
+  resolveCueAmbiguity(events, t) {
+    if (!this.cueAmbig || this.shot) { if (this.shot) this.cueAmbig = null; return; }
+    const sp = (tr) => Math.hypot(tr.svx, tr.svy);
+    const mover = [...this.cueAmbig].map((id) => this.tracks[id]).filter((tr) => tr.status === 'active' && tr.missing === 0 && sp(tr) > 0.3).sort((a, b) => sp(b) - sp(a))[0];
+    if (!mover) return;
+    if (mover.id !== 0 && this.tracks[0].status === 'active') { this.swapTracks(0, mover.id); events.push({ type: 'cueBound', t, id: mover.id }); }
+    this.cueAmbig = null;
+  }
+
   auditSwap(i, j, ci, cj) { this.swapTracks(i, j); const a = this.tracks[i], b = this.tracks[j]; if (ci && ci.feat) a.app = { ...ci.feat }; if (cj && cj.feat) b.app = { ...cj.feat }; }
 
   /** A ball resting in a pocket mouth is half hidden by the jaws and flickers in and out; its events are not trustworthy. */
@@ -417,6 +456,8 @@ export class Tracker {
   }
 
   shotLogic(events, t, dt) {
+    const c0 = this.tracks[0];
+    if (this.quiet && !(c0.status === 'active' && c0.missing === 0 && Math.hypot(c0.rv[0], c0.rv[1]) > 1.2)) { if (!this.shot || true) this.shot = null; this.cueRun = 0; this.struckRun = 0; return; }
     const moving = this.tracks.filter((tr) => tr.status === 'active' && tr.missing === 0 && !tr.rest);
     // human moving balls by hand is not a shot: require the cue ball to be moving fast, or a hit/pot (handled elsewhere)
     if (!this.shot) {
@@ -439,7 +480,20 @@ export class Tracker {
       if (tr.missing === 0) (this.trails[tr.id] ||= []).push([tr.x, tr.y, t]);       // only where the ball was actually seen: coasting guesses are not evidence
     }
     if (moving.length) this.shot.stillT = 0; else this.shot.stillT += dt;
-    if (this.shot.stillT >= this.endHold) {
+    // a quick follow-up: the cue ball has sat still for a moment while other balls were still rolling, and now takes off again. That is a second stroke,
+    // so close this shot and open the next one rather than letting both merge into one record.
+    const c = this.tracks[0], ok = c.status === 'active' && c.missing === 0, sh = this.shot;
+    if (ok && !c.rest && Math.hypot(c.rv[0], c.rv[1]) > 0.3) sh.cueMoved = true;          // only stillness AFTER the cue has run in this shot counts
+    if (sh.cueMoved && ok && c.rest) sh.cueStillT = (sh.cueStillT || 0) + dt; else if (ok && !c.rest && !(Math.hypot(c.rv[0], c.rv[1]) > 0.8)) sh.cueStillT = 0;
+    if (sh.cueMoved && (sh.cueStillT || 0) >= 0.15 && ok && !c.rest && Math.hypot(c.rv[0], c.rv[1]) > 0.8 && !moving.some((o) => o.id !== 0 && Math.hypot(o.x - c.x, o.y - c.y) < 0.2)) {     // not bumped by a rolling ball
+      this.cueFast = (this.cueFast || 0) + 1;
+      if (this.cueFast >= 2) { this.cueFast = 0; this.finishShot(events, t); this.startShot(t, events, 'cue'); return; }
+    } else this.cueFast = 0;
+    if (this.shot.stillT >= this.endHold) this.finishShot(events, t);
+  }
+
+  finishShot(events, t) {
+    {
       const rec = buildShotRecord(this.shot.events, this.shot.isBreak);
       rec.maxSpeed = this.shot.maxSpeed; rec.duration = t - this.shot.t0; rec.id = this.shot.id;
       rec.start = this.shot.start; rec.end = {}; for (const tr of this.tracks) rec.end[tr.id] = tr.status === 'active' ? [tr.x, tr.y] : null;

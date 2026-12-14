@@ -3,8 +3,8 @@
 //   2. warp: homography to a top-down image (WARP_W px for the table length)
 //   3. updateCloth: learn a per-pixel "empty cloth" reference (handles lamp falloff and vignetting)
 //   4. detect: foreground mask -> distance transform -> ball-sized peaks -> sub-pixel centres -> colour features
-import { solveHomography, applyH, convexHull, minAreaRect, clamp, smoothstep, rgb2hsv, hueDist } from './geometry.js';
-import { TEMPLATES } from './ballset.js';
+import { solveHomography, applyH, convexHull, minAreaRect, quadFromHull, clamp, smoothstep, rgb2hsv, hueDist } from './geometry.js';
+import { TEMPLATES, BALLSET } from './ballset.js';
 import { CUSHION_W } from './sim.js';
 
 export const WARP_W = 800;
@@ -67,7 +67,93 @@ export class TableVision {
     const dst = [[0, 0], [this.ww, 0], [this.ww, this.wh], [0, this.wh]];
     this.H = solveHomography(dst, this.quad);       // warp -> image
     this.Hinv = solveHomography(this.quad, dst);    // image -> warp
-    this.clothReady = false;
+    this.clothReady = false; this.par = undefined; this.emptyRef = null;
+  }
+
+
+  /** From a tilted or low camera every ball drags a dark shadow that is cloth-coloured but darker, and the blob finder reports it as a
+   *  second "ball". A cloth-hued, darker, unwhite detection sitting right next to a real-looking one is that shadow: drop it. */
+  dropShadows(out) {
+    const hsv = this.clothHSV; if (!hsv || out.length < 2) return;
+    const near = 3.6 * this.r, isShadow = (d) => {
+      const f = d.feat; return f && hueDist(f.hue, hsv[0]) < 42 && f.white < 0.5 && f.dark < 0.35 && f.val < hsv[2] - 0.07 && f.sat > 0.2;
+    };
+    const sh = out.map(isShadow);
+    for (let i = out.length - 1; i >= 0; i--) {
+      if (!sh[i]) continue;
+      let friend = false;
+      for (let j = 0; j < out.length; j++) if (j !== i && !sh[j] && Math.hypot(out[j].px - out[i].px, out[j].py - out[i].py) < near) { friend = true; break; }
+      if (friend) { this.rejected = (this.rejected || 0) + 1; out.splice(i, 1); }
+    }
+  }
+
+  /** The warp stretches a tilted view unevenly (a far-end ball becomes a wide ellipse, its shadow lands 3+ radii away), so "no two balls
+   *  closer than 1.5 radii" is checked in warp pixels but is not true to the picture. Redo it in picture space, with the ball's local
+   *  size there. Overhead views are unaffected: picture and warp distances scale together. */
+  dropImageDuplicates(out) {
+    if (out.length < 2) return;
+    const H = this.H, pt = out.map((d) => applyH(H, d.px, d.py));
+    const rImg = out.map((d, i) => {
+      const a = applyH(H, d.px + 1, d.py), b = applyH(H, d.px, d.py + 1), p = pt[i];
+      const det = Math.abs((a[0] - p[0]) * (b[1] - p[1]) - (a[1] - p[1]) * (b[0] - p[0]));
+      return this.r * Math.sqrt(det);
+    });
+    const drop = new Set();
+    // a rack or a cluster of touching balls is full of close pairs that are all real: only an ISOLATED pair (a ball and its own shadow or smear) is a duplicate
+    const near = out.map((_, i) => out.reduce((c, _q, j) => c + (j !== i && Math.hypot(pt[i][0] - pt[j][0], pt[i][1] - pt[j][1]) < 2.7 * Math.min(rImg[i], rImg[j]) ? 1 : 0), 0));
+    for (let i = 0; i < out.length; i++) {
+      if (drop.has(i)) continue;
+      for (let j = i + 1; j < out.length; j++) {
+        if (drop.has(j) || near[i] > 1 || near[j] > 1) continue;
+        if (Math.hypot(pt[i][0] - pt[j][0], pt[i][1] - pt[j][1]) < 2.15 * Math.min(rImg[i], rImg[j])) {
+          // keep the stronger: a real-looking (non-weak) one, then more edge votes
+          const body = (d) => (d.feat ? d.feat.white + d.feat.chroma : 0);        // the ball itself is brighter / more coloured than its shadow
+          const keepI = (out[i].weak === out[j].weak) ? (Math.abs(body(out[i]) - body(out[j])) > 0.1 ? body(out[i]) > body(out[j]) : (out[i].votes || 0) >= (out[j].votes || 0)) : !out[i].weak;
+          drop.add(keepI ? j : i); if (!keepI) break;
+        }
+      }
+    }
+    if (drop.size) { this.rejected = (this.rejected || 0) + drop.size; for (let i = out.length - 1; i >= 0; i--) if (drop.has(i)) out.splice(i, 1); }
+  }
+
+  /** A tilted camera sees a ball's centre (a ball-radius above the cloth) displaced away from where it touches the table. The warp assumes
+   *  everything lies on the cloth plane, so correct each detection: rebuild the camera from the table outline (focal length guessed from the
+   *  picture width), project the plane at ball-centre height, and map the detection back through it. Does nothing for an overhead view. */
+  fixParallax(out) {
+    if (this.par === undefined) this.par = this.buildParallax();
+    const P = this.par; if (!P || !out.length) return;
+    for (const d of out) {
+      const [ix, iy] = applyH(this.H, d.x * this.s, d.y * this.s);        // where the detection sits in the picture
+      const w = P[6] * ix + P[7] * iy + P[8]; if (Math.abs(w) < 1e-9) continue;
+      const nx = (P[0] * ix + P[1] * iy + P[2]) / w, ny = (P[3] * ix + P[4] * iy + P[5]) / w;
+      if (!isFinite(nx) || !isFinite(ny) || Math.hypot(nx - d.x, ny - d.y) > 0.08) continue;
+      d.x0 = d.x; d.y0 = d.y; d.x = nx; d.y = ny;
+    }
+  }
+  buildParallax() {
+    const q = this.quad, w = this.imgW; if (!q || !w) return null;
+    const len = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+    const tilt = Math.max(Math.abs(len(q[0], q[1]) / len(q[3], q[2]) - 1), Math.abs(len(q[1], q[2]) / len(q[0], q[3]) - 1));
+    if (tilt < 0.06) return null;                                         // close enough to overhead
+    const s = this.s, f = 0.8 * w, cx = w / 2, cy = this.imgH / 2;
+    const Hm = [this.H[0] * s, this.H[1] * s, this.H[2], this.H[3] * s, this.H[4] * s, this.H[5], this.H[6] * s, this.H[7] * s, this.H[8]];
+    const Ki = (v) => [(v[0] - cx * v[2]) / f, (v[1] - cy * v[2]) / f, v[2]];
+    const c1 = Ki([Hm[0], Hm[3], Hm[6]]), c2 = Ki([Hm[1], Hm[4], Hm[7]]), c3 = Ki([Hm[2], Hm[5], Hm[8]]);
+    const lam = 2 / (Math.hypot(...c1) + Math.hypot(...c2)), r1 = c1.map((v) => v * lam), r2 = c2.map((v) => v * lam), t = c3.map((v) => v * lam);
+    const r3 = [r1[1] * r2[2] - r1[2] * r2[1], r1[2] * r2[0] - r1[0] * r2[2], r1[0] * r2[1] - r1[1] * r2[0]];
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    // which way is "up" (towards the camera) in table coordinates: the camera centre is -R^T t, and its height along r3 is -r3.t
+    const up = -dot(r3, t) >= 0 ? 1 : -1, z = up * 0.028575;
+    this.foot = [-(r1[0] * t[0] + r1[1] * t[1] + r1[2] * t[2]), -(r2[0] * t[0] + r2[1] * t[1] + r2[2] * t[2])];       // camera position straight down on the cloth (metres)
+    const col3 = [t[0] + z * r3[0], t[1] + z * r3[1], t[2] + z * r3[2]];
+    const K = (v) => [f * v[0] + cx * v[2], f * v[1] + cy * v[2], v[2]];
+    const a = K(r1), b = K(r2), c = K(col3);
+    const Hr = [a[0], b[0], c[0], a[1], b[1], c[1], a[2], b[2], c[2]];     // table (X,Y,1) -> picture, for a point at ball-centre height
+    const det = Hr[0] * (Hr[4] * Hr[8] - Hr[5] * Hr[7]) - Hr[1] * (Hr[3] * Hr[8] - Hr[5] * Hr[6]) + Hr[2] * (Hr[3] * Hr[7] - Hr[4] * Hr[6]);
+    if (!isFinite(det) || Math.abs(det) < 1e-12) return null;
+    return [(Hr[4] * Hr[8] - Hr[5] * Hr[7]) / det, (Hr[2] * Hr[7] - Hr[1] * Hr[8]) / det, (Hr[1] * Hr[5] - Hr[2] * Hr[4]) / det,
+      (Hr[5] * Hr[6] - Hr[3] * Hr[8]) / det, (Hr[0] * Hr[8] - Hr[2] * Hr[6]) / det, (Hr[2] * Hr[3] - Hr[0] * Hr[5]) / det,
+      (Hr[3] * Hr[7] - Hr[4] * Hr[6]) / det, (Hr[1] * Hr[6] - Hr[0] * Hr[7]) / det, (Hr[0] * Hr[4] - Hr[1] * Hr[3]) / det];   // picture -> table at ball height
   }
 
   warpToImg(u, v) { return applyH(this.H, u, v); }
@@ -79,8 +165,16 @@ export class TableVision {
     const w = img.width, h = img.height, d = img.data;
     const w2 = w >> 1, h2 = h >> 1;
     // centre colour
-    const sample = [];
-    for (let y = Math.floor(h * 0.4); y < h * 0.6; y += 3) for (let x = Math.floor(w * 0.4); x < w * 0.6; x += 3) { const i = (y * w + x) * 4; sample.push([d[i], d[i + 1], d[i + 2]]); }
+    // the cloth is the dominant coloured thing in the middle of the picture: take the commonest hue there (saturation-weighted, so a
+    // grey wall, white balls and wood do not outvote it), then the median colour of the pixels in that hue bin
+    const bins = new Float32Array(36), pix = [];
+    for (let y = Math.floor(h * 0.3); y < h * 0.7; y += 3) for (let x = Math.floor(w * 0.3); x < w * 0.7; x += 3) {
+      const i = (y * w + x) * 4, [hh, ss, vv] = rgb2hsv(d[i], d[i + 1], d[i + 2]); if (vv < 0.16) continue;
+      bins[Math.floor(hh / 10) % 36] += Math.min(1, ss / 0.3); pix.push([d[i], d[i + 1], d[i + 2], hh]);
+    }
+    let bb = 0; for (let k = 0; k < 36; k++) { const sm = bins[k] + 0.5 * (bins[(k + 35) % 36] + bins[(k + 1) % 36]); if (sm > (bins[bb] + 0.5 * (bins[(bb + 35) % 36] + bins[(bb + 1) % 36]))) bb = k; }
+    const hc = bb * 10 + 5, sample = pix.filter((p) => hueDist(p[3], hc) < 18);
+    if (sample.length < 20) return null;
     const ch = (k) => { const a = Float32Array.from(sample, (p) => p[k]).sort(); return a[a.length >> 1]; };
     const c0 = [ch(0), ch(1), ch(2)];
     const [h0, s0] = rgb2hsv(c0[0], c0[1], c0[2]);
@@ -91,23 +185,59 @@ export class TableVision {
       const [hh, ss, vv] = rgb2hsv(d[i], d[i + 1], d[i + 2]);
       if (vv > 0.16 && ss > 0.4 * s0 && hueDist(hh, h0) < 28) mask[y * w2 + x] = 1;
     }
-    // largest connected component
-    const lab = new Int32Array(w2 * h2); let best = 0, bestId = 0, id = 0;
-    const stack = new Int32Array(w2 * h2);
+    // connected components of cloth-coloured pixels; the table is the one that owns the middle of the picture AND has pockets at its corners
+    const lab = new Int32Array(w2 * h2), comps = [], stack = new Int32Array(w2 * h2); let id = 0;
     for (let p0 = 0; p0 < mask.length; p0++) {
       if (!mask[p0] || lab[p0]) continue;
-      id++; let sp = 0, cnt = 0; stack[sp++] = p0; lab[p0] = id;
+      id++; let sp = 0, cnt = 0, mass = 0; stack[sp++] = p0; lab[p0] = id;
       while (sp) {
         const p = stack[--sp]; cnt++;
         const x = p % w2, y = (p / w2) | 0;
+        { const dx = (x / w2 - 0.5) / 0.28, dy = (y / h2 - 0.5) / 0.28; mass += Math.exp(-(dx * dx + dy * dy)); }
         if (x > 0 && mask[p - 1] && !lab[p - 1]) { lab[p - 1] = id; stack[sp++] = p - 1; }
         if (x < w2 - 1 && mask[p + 1] && !lab[p + 1]) { lab[p + 1] = id; stack[sp++] = p + 1; }
         if (y > 0 && mask[p - w2] && !lab[p - w2]) { lab[p - w2] = id; stack[sp++] = p - w2; }
         if (y < h2 - 1 && mask[p + w2] && !lab[p + w2]) { lab[p + w2] = id; stack[sp++] = p + w2; }
       }
-      if (cnt > best) { best = cnt; bestId = id; }
+      if (cnt > w2 * h2 * 0.05) comps.push({ id, cnt, mass });
     }
-    if (best < w2 * h2 * 0.08) return null;
+    if (!comps.length) return null;
+    comps.sort((a, b) => b.mass - a.mass);
+    const vCloth = rgb2hsv(c0[0], c0[1], c0[2])[2];
+    let result = null;
+    for (const comp of comps.slice(0, 3)) {
+      const r = this.fitComponent(img, lab, comp.id, w2, h2);
+      if (!r) continue;
+      const pockets = this.pocketScore(img, r.outer, vCloth);
+      r.pockets = pockets; r.score = comp.mass / comps[0].mass + 1.5 * pockets;     // pockets are the giveaway: a wall has none
+      if (!result || r.score > result.score) result = r;
+    }
+    if (!result) return null;
+    const { quad, aspectErr, persp, pockets } = result;
+    return { quad, aspectErr, persp, pockets, confidence: clamp(1 - aspectErr * 3 + 0.25 * pockets, persp ? 0.3 : 0, 1) };
+  }
+
+  /** Dark spots at the six pocket positions of a candidate table outline (4 corners + the middle of each long side). Returns 0..1. */
+  pocketScore(img, outer, vCloth) {
+    const c = this.cushion, Lo = this.L + 2 * c, Wo = this.W + 2 * c, w = img.width, h = img.height, d = img.data;
+    const H = solveHomography([[0, 0], [Lo, 0], [Lo, Wo], [0, Wo]], outer);
+    const spots = [[0.6 * c, 0.6 * c], [Lo - 0.6 * c, 0.6 * c], [Lo - 0.6 * c, Wo - 0.6 * c], [0.6 * c, Wo - 0.6 * c], [Lo / 2, 0.5 * c], [Lo / 2, Wo - 0.5 * c]];
+    let dark = 0;
+    for (const [u, v] of spots) {
+      let sum = 0, n = 0;
+      for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) {
+        const [x, y] = applyH(H, u + a * 0.5 * c, v + b * 0.5 * c), xi = Math.round(x), yi = Math.round(y);
+        if (xi < 0 || yi < 0 || xi >= w || yi >= h) continue;
+        const i = (yi * w + xi) * 4; sum += Math.max(d[i], d[i + 1], d[i + 2]) / 255; n++;
+      }
+      if (n >= 5 && sum / n < 0.62 * vCloth) dark++;
+    }
+    return dark / 6;
+  }
+
+  /** Fit the table outline to one cloth component: a rectangle if the camera is overhead, else a four-sided perspective shape. */
+  fitComponent(img, lab, bestId, w2, h2) {
+    const h = img.height, w = img.width;
     // boundary points in full-res coordinates. A mask sample at (2x,2y) stands for the pixel [2x,2x+1], and the true
     // edge lies in the unsampled gap, so the near edge is 2*lo-0.5 and the far edge is 2*hi+1.5 (unbiased).
     const pts = [];
@@ -123,26 +253,40 @@ export class TableVision {
     }
     const hull = convexHull(pts);
     const bias = 0.00125 * w; // mask includes half-blended edge pixels: pull every edge in a little
+    const c = this.cushion, Lo = this.L + 2 * c, Wo = this.W + 2 * c, expect = Lo / Wo;
+    const len = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+    // Candidate 1: a rectangle (camera straight overhead). Candidate 2: a general quadrilateral (camera tilted: the table is a trapezoid).
+    // Either way the long side may run up the picture (a portrait view), so the corners are relabelled to put the long side first.
+    const label = (q) => {                                   // q: 4 points in winding order -> [TL,TR,BR,BL] with TL->TR the long side
+      let k = 0; const top = (len(q[0], q[1]) + len(q[3], q[2])) / 2, side = (len(q[1], q[2]) + len(q[0], q[3])) / 2;
+      if ((top < side) === (expect > 1)) k = 1;
+      return [q[k % 4], q[(k + 1) % 4], q[(k + 2) % 4], q[(k + 3) % 4]];
+    };
+    const insetQuad = (outer) => {                           // pull each corner in by the cushion width, through the perspective map
+      const H = solveHomography([[0, 0], [Lo, 0], [Lo, Wo], [0, Wo]], outer);
+      return [[c, c], [Lo - c, c], [Lo - c, Wo - c], [c, Wo - c]].map(([x, y]) => applyH(H, x, y));
+    };
+    let outer = null, aspectErr = 1, persp = false;
     const rect = minAreaRect(hull);
-    if (!rect) return null;
-    const [TL, TR, BR, BL] = shrinkRect(rect, bias);
-    const lenU = Math.hypot(TR[0] - TL[0], TR[1] - TL[1]), lenV = Math.hypot(BL[0] - TL[0], BL[1] - TL[1]);
-    const c = this.cushion;
-    const aspect = lenU / lenV, expect = (this.L + 2 * c) / (this.W + 2 * c);
-    const aspectErr = Math.abs(aspect / expect - 1);
-    const u = [(TR[0] - TL[0]) / lenU, (TR[1] - TL[1]) / lenU], v = [(BL[0] - TL[0]) / lenV, (BL[1] - TL[1]) / lenV];
-    const iu = c * lenU / (this.L + 2 * c), iv = c * lenV / (this.W + 2 * c);
-    const quad = [
-      [TL[0] + u[0] * iu + v[0] * iv, TL[1] + u[1] * iu + v[1] * iv],
-      [TR[0] - u[0] * iu + v[0] * iv, TR[1] - u[1] * iu + v[1] * iv],
-      [BR[0] - u[0] * iu - v[0] * iv, BR[1] - u[1] * iu - v[1] * iv],
-      [BL[0] + u[0] * iu - v[0] * iv, BL[1] + u[1] * iu - v[1] * iv],
-    ];
-    return { quad, aspectErr, confidence: clamp(1 - aspectErr * 3, 0, 1) };
+    if (rect) {
+      const R = label(shrinkRect(rect, bias));
+      const e = Math.abs((len(R[0], R[1]) / len(R[0], R[3])) / expect - 1);
+      if (e < 0.15) { outer = R; aspectErr = e; }
+    }
+    if (!outer) {
+      const Q = quadFromHull(hull);
+      if (!Q) return null;
+      const R = label(Q.map((p) => p.slice()));
+      const top = (len(R[0], R[1]) + len(R[3], R[2])) / 2, side = (len(R[1], R[2]) + len(R[0], R[3])) / 2;
+      // perspective bends edge lengths, so judge the shape loosely; also require a convex, reasonably large four-sided table
+      aspectErr = Math.abs((top / side) / expect - 1) * 0.5; persp = true; outer = R;
+    }
+    return { quad: insetQuad(outer), outer, aspectErr, persp };
   }
 
   // -------------------------------------------------------------------------------------- warping
   warp(img) {
+    this.imgW = img.width; this.imgH = img.height; this.src = img;
     const sw = img.width, sh = img.height, src = img.data, out = this.data, H = this.H, ww = this.ww, wh = this.wh;
     for (let j = 0; j < wh; j++) {
       const v = j + 0.5;
@@ -173,6 +317,7 @@ export class TableVision {
     for (let j = 0; j < wh; j += 4) for (let i = 0; i < ww; i += 4) { const o = (j * ww + i) * 4; sr.push(data[o]); sg.push(data[o + 1]); sb.push(data[o + 2]); }
     const med = (a) => Float32Array.from(a).sort()[a.length >> 1];
     const m0 = [med(sr), med(sg), med(sb)], sum0 = m0[0] + m0[1] + m0[2];
+    this.clothHSV = rgb2hsv(m0[0], m0[1], m0[2]);
     const cr0 = m0[0] / sum0, cg0 = m0[1] / sum0;
     const gx = Math.ceil(ww / CELL), gy = Math.ceil(wh / CELL);
     const grid = new Float32Array(gx * gy * 3), valid = new Uint8Array(gx * gy);
@@ -220,9 +365,24 @@ export class TableVision {
     this.clothReady = true;
   }
 
+  /** Keep the current cloth model as the "empty table" reference. Call it on a frame with no balls (or few), after warp() + updateCloth(). */
+  captureEmpty() { if (!this.clothReady) return false; this.emptyRef = Float32Array.from(this.ref); this.emptyN = 0; return true; }
+  clearEmpty() { this.emptyRef = null; }
+  /** The empty-table reference, scaled to the current exposure: the phone's auto-exposure and the room lights drift, the cloth's pattern does not. */
+  effectiveRef() {
+    const E = this.emptyRef; if (!E) return this.ref;
+    const { ww, wh, data } = this, n = ww * wh, g = [[], [], []];
+    for (let p = 0; p < n; p += 37) { const o = p * 4, q = p * 3; for (let k = 0; k < 3; k++) { const e = E[q + k]; if (e > 20) { const rt = data[o + k] / e; if (rt > 0.6 && rt < 1.6) g[k].push(rt); } } }
+    const gain = g.map((a) => { if (a.length < 50) return 1; a.sort((x, y) => x - y); return a[a.length >> 1]; });
+    const R = this.effRef || (this.effRef = new Float32Array(n * 3));
+    for (let p = 0, m = n * 3; p < m; p += 3) { R[p] = E[p] * gain[0]; R[p + 1] = E[p + 1] * gain[1]; R[p + 2] = E[p + 2] * gain[2]; }
+    return R;
+  }
+
   // ------------------------------------------------------------------------------------ detection
   detect() {
-    const { ww, wh, data, ref, fg, fg2, pocketMask, r, s } = this, n = ww * wh;
+    const { ww, wh, data, fg, fg2, pocketMask, r, s } = this, n = ww * wh;
+    const ref = this.effectiveRef();
     // adaptive threshold from the typical cloth residual
     const ds = [];
     for (let p = 0; p < n; p += 61) { const o = p * 4, q = p * 3; const a = data[o] - ref[q], b = data[o + 1] - ref[q + 1], c = data[o + 2] - ref[q + 2]; ds.push(Math.sqrt(a * a + b * b + c * c)); }
@@ -233,6 +393,39 @@ export class TableVision {
     for (let p = 0; p < n; p++) {
       const o = p * 4, q = p * 3; const a = data[o] - ref[q], b = data[o + 1] - ref[q + 1], c = data[o + 2] - ref[q + 2];
       fg[p] = a * a + b * b + c * c > T2 && !(pocketMask[p] && Math.max(data[o], data[o + 1], data[o + 2]) < 60) ? 1 : 0;
+    }
+    // colour, not just brightness: cloth is cloth if it has the table's hue and a decent share of its saturation, however the light has dimmed or washed it out
+    // (shadows, the cushion face and lamp falloff stay on the cloth's hue/saturation line). A ball is anything else: another hue (reds, yellows), a collapse of
+    // saturation to white, or far darker than the cloth (black). Works the same for blue, green or any other cloth.
+    if (this.par === undefined) this.par = this.buildParallax();
+    if (this.par && this.clothHSV && !this.noColourMask) {      // tilted views only: the overhead footage and simulator measured better without it
+      const hC = this.clothHSV[0];
+      for (let p = 0; p < n; p++) {
+        const o = p * 4, q = p * 3, R = data[o], G = data[o + 1], B = data[o + 2];
+        const mx = R > G ? (R > B ? R : B) : (G > B ? G : B), mn = R < G ? (R < B ? R : B) : (G < B ? G : B);
+        if (mx < 25) continue;
+        const sat = (mx - mn) / mx, rmx = Math.max(ref[q], ref[q + 1], ref[q + 2]), rmn = Math.min(ref[q], ref[q + 1], ref[q + 2]), sRef = rmx ? (rmx - rmn) / rmx : 0;
+        const vr = mx / (rmx || 1);
+        if (sat < 0.12 && sRef < 0.12) continue;          // grey cloth: no colour to go on
+        let h = 0; const d = mx - mn;
+        if (d > 0) { h = mx === R ? ((G - B) / d) % 6 : mx === G ? (B - R) / d + 2 : (R - G) / d + 4; h *= 60; if (h < 0) h += 360; }
+        const dh = hueDist(h, hC);
+        const clothLike = sat > 0.45 * sRef && vr > 0.74 && dh < 28;
+        if (fg[p]) { if (clothLike && sat > 0.2) fg[p] = 0; }
+        else if (sat > 0.22 && vr > 0.3 && dh > 42) fg[p] = 1;         // plainly another colour, even if about as bright as the cloth
+      }
+    }
+    // tilted camera: the visible cushion face and ball shadows are cloth-coloured but darker. They are not balls, so they are not foreground.
+    if (this.par === undefined) this.par = this.buildParallax();
+    if (this.par && this.clothHSV && !this.noDarkCloth) {
+      const [ch, cs, cv] = this.clothHSV;
+      const bw = Math.round(2.4 * r);       // the visible cushion face lies in a band along the table edge; a ball's own (dark blue) shell elsewhere must stay
+      for (let p = 0; p < n; p++) {
+        if (!fg[p]) continue;
+        const px = p % ww, py = (p / ww) | 0; if (px >= bw && px < ww - bw && py >= bw && py < wh - bw) continue;
+        const o = p * 4, [h, sa, v] = rgb2hsv(data[o], data[o + 1], data[o + 2]);
+        if (hueDist(h, ch) < 35 && sa > 0.45 * cs && v < cv * 0.93 && v > 0.42) fg[p] = 0;
+      }
     }
     // majority filter: fills specks inside balls and removes isolated noise
     fg2.fill(0);
@@ -317,6 +510,8 @@ export class TableVision {
       if (peaks.some((q) => Math.hypot(q[0] - c[0], q[1] - c[1]) < sep)) continue;
       peaks.push(c);
     }
+    this.dbgFails = [];
+    this.dbgStage = { cands: cands.length, peaks: peaks.length, fat: fatKept.length, vthr: Math.round(vthr), top: this.houghVotes.slice(0, 8) };
     // ---- edge-based circle fit (fixed radius) for sub-pixel centres, then verify with mask coverage
     const out = [];
     for (const pk of peaks) {
@@ -341,9 +536,10 @@ export class TableVision {
         if (dx * dx + dy * dy <= 0.64 * r * r) { if (pocketMask[y * ww + x] && Math.max(data[(y * ww + x) * 4], data[(y * ww + x) * 4 + 1], data[(y * ww + x) * 4 + 2]) < 60) { masked++; continue; } tot++; if (fg2[y * ww + x]) inside++; }
       }
       const cov = tot ? inside / tot : 0;
-      if (cov < 0.8 || tot < 0.45 * (tot + masked)) continue;
+      if (cov < 0.8 || tot < 0.45 * (tot + masked)) { (this.dbgFails ||= []).push([Math.round(cx), Math.round(cy), +cov.toFixed(2)]); continue; }
       if (out.every((o) => Math.hypot(o.px - cx, o.py - cy) > 1.5 * r)) out.push({ px: cx, py: cy, cov, votes: pk[2] });
     }
+    this.dbgStage.covOk = out.length; this.dbgStage.fails = this.dbgFails;
     // pocket cups and jaws look like dark balls from above, and no ball can rest inside a pocket mouth
     {
       const { L, W } = this, P = [[0, 0, 0.1], [L / 2, 0, 0.08], [L, 0, 0.1], [0, W, 0.1], [L / 2, W, 0.08], [L, W, 0.1]];
@@ -351,14 +547,20 @@ export class TableVision {
     }
     for (const d of out) {
       d.x = d.px / s; d.y = d.py / s;
-      d.feat = this.features(d.px, d.py);
+      d.feat = this.features(d.px, d.py); d.feat.cream = this.creamAt(d.px, d.py);
       d.scores = classify(d.feat);
       let mx = 0; for (let i = 0; i < 16; i++) if (d.scores[i] > mx) mx = d.scores[i];
       d.best = mx;
     }
     // a ball whose colour matches no textbook template is still a ball (odd sets, lamp colour): keep it, flag it weak, and let the
     // tracker identify it from how that ball looked earlier
-    for (const d of out) d.weak = d.best < 0.08;
+    for (const d of out) {          // weak = matches no textbook ball in EITHER set (the set is not known until Start, and reds look like skin under the US colours)
+      d.weak = d.best < 0.08;
+      if (d.weak && d.feat && !(d.feat.hue >= 0 && d.feat.hue <= 42 && d.feat.sat >= 0.2 && d.feat.sat <= 0.62 && d.feat.white < 0.3)) { const alt = classify(d.feat, BALLSET.name === 'uk' ? 'us' : 'uk'); let m = 0; for (let i = 0; i < 16; i++) if (alt[i] > m) m = alt[i]; if (m >= 0.5) { d.weak = false; d.altSet = true; } }
+    }
+    this.dbgStage.pre = out.length;
+    if (this.par === undefined) this.par = this.buildParallax();
+    if (this.par) { if (!this.noShadowDrop) this.dropShadows(out); if (!this.noDedupe) this.dropImageDuplicates(out); }        // tilted camera only: an overhead view has neither smeared balls nor long shadows
     this.markIntrusions(out);
     // rails, cushions and pocket jaws look like "not cloth" and wood looks like skin, so the hand tests only apply away from the edges
     const inner = (d) => d.x > 0.12 && d.x < this.L - 0.12 && d.y > 0.12 && d.y < this.W - 0.12;
@@ -369,7 +571,9 @@ export class TableVision {
         let n = 0, k = 0;
         for (let a = 0; a < 24; a++) for (const m of [1.45, 1.85]) {
           const x = Math.round(cx + Math.cos(a * Math.PI / 12) * r * m), y = Math.round(cy + Math.sin(a * Math.PI / 12) * r * m);
-          if (x < 0 || y < 0 || x >= W2 || y >= H2) continue; const o = (y * W2 + x) * 4; n++;
+          if (x < 0 || y < 0 || x >= W2 || y >= H2) continue;
+          if (out.some((q) => (q.px !== cx || q.py !== cy) && Math.hypot(q.px - x, q.py - y) < 1.2 * r)) continue;        // that sample is another ball (a rack), not skin
+          const o = (y * W2 + x) * 4; n++;
           const [h, sa, v] = rgb2hsv(D[o], D[o + 1], D[o + 2]);
           if (h >= 0 && h <= 42 && sa >= 0.18 && sa <= 0.62 && v > 0.5) k++;
         }
@@ -378,6 +582,7 @@ export class TableVision {
       for (let i = out.length - 1; i >= 0; i--) if (inner(out[i]) && skinRing(out[i].px, out[i].py) > 0.28) { this.rejected = (this.rejected || 0) + 1; out.splice(i, 1); }
     }
     // ...but skin and sleeves are not balls: drop weak detections that look like skin, or that sit inside a big non-cloth blob (an arm)
+    this.dbgStage.afterSkin = out.length;
     {
       const { fg2: F, ww: W_, wh: H_ } = this, rr = Math.round(1.8 * r);
       const frac = (cx, cy) => { let a = 0, t = 0; for (let y = Math.max(0, Math.round(cy) - rr); y <= Math.min(H_ - 1, Math.round(cy) + rr); y++) for (let x = Math.max(0, Math.round(cx) - rr); x <= Math.min(W_ - 1, Math.round(cx) + rr); x++) { const dx = x - cx, dy = y - cy; if (dx * dx + dy * dy <= rr * rr) { t++; if (F[y * W_ + x]) a++; } } return t ? a / t : 0; };
@@ -388,7 +593,9 @@ export class TableVision {
       }
     }
     if (this.requireColour === true) for (let i = out.length - 1; i >= 0; i--) if (out[i].weak) { this.rejected = (this.rejected || 0) + 1; out.splice(i, 1); }
+    this.dbgStage.afterArm = out.length;
     this.fat = fatKept; this.ne = ne;
+    this.fixParallax(out);
     return out;
   }
 
@@ -451,21 +658,44 @@ export class TableVision {
     return n ? f / n : 0;
   }
 
+  /** Fraction of a ball's footprint (in the camera picture, not the warped copy) that is warm and not blown out. A cream/yellow ball keeps a
+   *  warm tint on its shaded underside even when its lit side clips to white; a white ball's shade is grey-blue. */
+  creamAt(px, py) {
+    const img = this.src, H = this.H; if (!img) return 0;
+    const p = applyH(H, px, py), a = applyH(H, px + 1, py), b = applyH(H, px, py + 1);
+    const rI = this.r * Math.sqrt(Math.abs((a[0] - p[0]) * (b[1] - p[1]) - (a[1] - p[1]) * (b[0] - p[0])));
+    if (!(rI > 2)) return 0;
+    const R = rI * 1.5, W = img.width, Hh = img.height, d = img.data;
+    let c = 0;
+    for (let y = Math.max(0, Math.floor(p[1] - R)); y <= Math.min(Hh - 1, Math.ceil(p[1] + R)); y++) for (let x = Math.max(0, Math.floor(p[0] - R)); x <= Math.min(W - 1, Math.ceil(p[0] + R)); x++) {
+      const dx = x - p[0], dy = y - p[1]; if (dx * dx + dy * dy > R * R) continue;
+      const o = (y * W + x) * 4, r = d[o], g = d[o + 1], bl = d[o + 2];
+      if (r > 120 && bl < 252 && Math.abs(g - r) < 22 && (r + g) / 2 - bl > 6) c++;
+    }
+    return c / (Math.PI * rI * rI);
+  }
+
   features(cx, cy) {
-    const { ww, wh, data, r } = this, rr = r * 0.88;
-    let n = 0, white = 0, dark = 0, chroma = 0, tint = 0;
+    const { ww, wh, data, r } = this, rr = r * 0.88, cr2 = r * r * 1.5;
+    let n = 0, white = 0, dark = 0, chroma = 0, tint = 0, wsum = 0, wn = 0, dim = 0, lsat = 0, ln = 0, cream = 0;
     const hist = new Float32Array(36), hs = [];
-    const x0 = Math.max(0, Math.floor(cx - rr)), x1 = Math.min(ww - 1, Math.ceil(cx + rr)), y0 = Math.max(0, Math.floor(cy - rr)), y1 = Math.min(wh - 1, Math.ceil(cy + rr));
+    const cr = r * 1.22, x0 = Math.max(0, Math.floor(cx - cr)), x1 = Math.min(ww - 1, Math.ceil(cx + cr)), y0 = Math.max(0, Math.floor(cy - cr)), y1 = Math.min(wh - 1, Math.ceil(cy + cr));
     for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
-      const dx = x + 0.5 - cx, dy = y + 0.5 - cy; if (dx * dx + dy * dy > rr * rr) continue;
-      const o = (y * ww + x) * 4; const [h, sa, v] = rgb2hsv(data[o], data[o + 1], data[o + 2]);
+      const dx = x + 0.5 - cx, dy = y + 0.5 - cy, d2 = dx * dx + dy * dy;
+      if (d2 > cr2) continue;
+      const o = (y * ww + x) * 4;
+      if (d2 > rr * rr) continue;
+      const [h, sa, v] = rgb2hsv(data[o], data[o + 1], data[o + 2]);
       n++;
+      if (v > 0.6) { wsum += ((data[o] + data[o + 1]) / 2 - data[o + 2]) / 255; wn++; }       // warmth of the lit part: cream/yellow > 0 > bluish white
+      if (v < 0.42) dim++;
+      if (v > 0.72) { lsat += sa; ln++; }
       if (sa >= 0.2 && v > 0.25) tint++;
       if (sa < 0.28 && v > 0.62) white++;
       else if (v < 0.22) dark++;
       else if (sa >= 0.35) { chroma++; hist[Math.floor(h / 10) % 36] += sa; hs.push(h, sa, v); }
     }
-    if (!n) return { white: 0, dark: 0, chroma: 0, tint: 0, hue: 0, sat: 0, val: 0 };
+    if (!n) return { white: 0, dark: 0, chroma: 0, tint: 0, hue: 0, sat: 0, val: 0, warm: 0, dim: 0, lsat: 0, cream: 0 };
     let bi = 0, bv = -1;
     for (let i = 0; i < 36; i++) { const v = hist[(i + 35) % 36] * 0.5 + hist[i] + hist[(i + 1) % 36] * 0.5; if (v > bv) { bv = v; bi = i; } }
     const ph = bi * 10 + 5;
@@ -473,13 +703,24 @@ export class TableVision {
     for (let k = 0; k < hs.length; k += 3) if (hueDist(hs[k], ph) < 30) { const a = hs[k] * Math.PI / 180; sc += Math.cos(a); sn_ += Math.sin(a); ss += hs[k + 1]; sv += hs[k + 2]; sn++; }
     let hue = ph;
     if (sn) { hue = Math.atan2(sn_, sc) * 180 / Math.PI; if (hue < 0) hue += 360; }
-    return { white: white / n, dark: dark / n, chroma: chroma / n, tint: tint / n, hue, sat: sn ? ss / sn : 0, val: sn ? sv / sn : 0 };
+    return { white: white / n, dark: dark / n, chroma: chroma / n, tint: tint / n, hue, sat: sn ? ss / sn : 0, val: sn ? sv / sn : 0, warm: wn ? wsum / wn : 0, dim: dim / n, lsat: ln ? lsat / ln : 0, cream: cream / (Math.PI * rr * rr) };
   }
 }
 
 /** Likelihood-ish score (0..1) for each of the 16 ball classes. */
-export function classify(f) {
+export function classify(f, set = BALLSET.name) {
   const sc = new Float32Array(16);
+  if (set === 'uk') {
+    // reds (pink-red to red hues), yellows (cream to yellow: warm lit surface), black, white
+    const redHue = 1 - smoothstep(18, 45, Math.min(hueDist(f.hue, 345), 90)), warmHue = 1 - smoothstep(18, 40, hueDist(f.hue, 48));
+    const colour = smoothstep(0.0005, 0.004, f.chroma) * smoothstep(0.25, 0.35, f.sat);       // reds are often mostly pink highlight: even a little real chroma counts
+    const red = redHue * colour;
+    const yellow = Math.max(warmHue * colour, Math.max(smoothstep(0.045, 0.12, f.warm), smoothstep(0.02, 0.06, f.cream)) * smoothstep(0.3, 0.55, f.white + f.chroma)) * (1 - red);
+    sc[8] = Math.max(smoothstep(0.35, 0.6, f.dark), smoothstep(0.2, 0.45, f.dim) * (1 - smoothstep(0.1, 0.25, f.chroma))) * (1 - yellow) * (1 - red);
+    sc[0] = smoothstep(0.5, 0.78, f.white) * (1 - smoothstep(0.02, 0.07, f.warm)) * (1 - smoothstep(0.02, 0.06, f.cream)) * (1 - smoothstep(0.1, 0.3, f.chroma)) * (1 - red);
+    for (let i = 1; i <= 7; i++) { sc[i] = red * 0.9; sc[i + 8] = yellow * 0.9; }
+    return sc;
+  }
   sc[0] = smoothstep(0.5, 0.78, f.white) * (1 - smoothstep(0.015, 0.06, f.chroma));
   sc[8] = smoothstep(0.4, 0.65, f.dark) * (1 - smoothstep(0.15, 0.3, f.chroma));
   const colourOK = smoothstep(0.015, 0.09, f.chroma) * (1 - sc[0]) * (1 - sc[8]);

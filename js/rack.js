@@ -13,7 +13,7 @@ export function rackSites(ax, ay, a, r) {
 /** dets: detections from TableVision. Returns {dets, added, fit} where dets has synthetic detections appended for rack sites nobody found. */
 export function completeRack(dets, vision, r) {
   const crowded = dets.filter((d) => dets.filter((o) => o !== d && Math.hypot(o.x - d.x, o.y - d.y) < 3.4 * r).length >= 2);
-  if (crowded.length < 7 || crowded.length > 15) return { dets, added: 0, fit: null };
+  if (crowded.length < 7 || crowded.length > 26) return { dets, added: 0, fit: null, why: 'crowded ' + crowded.length };
   // centre of the cluster, to limit where the apex can be
   const cx = crowded.reduce((a, d) => a + d.x, 0) / crowded.length, cy = crowded.reduce((a, d) => a + d.y, 0) / crowded.length;
   let best = null;
@@ -27,11 +27,14 @@ export function completeRack(dets, vision, r) {
       if (!best || m > best.m || (m === best.m && err < best.err)) best = { m, err, a, ax, ay };
     }
   }
-  if (!best || best.m < 7 || best.m < 0.85 * crowded.length) return { dets, added: 0, fit: null };
+  if (!best || best.m < 7 || (best.m < 0.85 * crowded.length && best.m < 12)) return { dets, added: 0, fit: null, why: 'matched ' + (best ? best.m : 0) + ' of ' + crowded.length + ' err ' + (best ? best.err.toFixed(3) : '') };
   // refine the lattice position with the matched balls
   let sx = 0, sy = 0, n = 0; const ref = rackSites(best.ax, best.ay, best.a, r);
   for (const site of ref) { let bd = null, be = 0.55 * r; for (const d of crowded) { const e = Math.hypot(d.x - site[0], d.y - site[1]); if (e < be) { be = e; bd = d; } } if (bd) { sx += bd.x - site[0]; sy += bd.y - site[1]; n++; } }
-  const fin = rackSites(best.ax + sx / n, best.ay + sy / n, best.a, r), out = dets.slice(); let added = 0;
+  const fin = rackSites(best.ax + sx / n, best.ay + sy / n, best.a, r);
+  // detections inside the rack that sit on no ball site are echoes (a ball's smear or shadow, a stick's glint): a rack has exactly 15 balls
+  const onSite = (d) => fin.some((q) => Math.hypot(d.x - q[0], d.y - q[1]) < 0.8 * r), inRack = (d) => fin.some((q) => Math.hypot(d.x - q[0], d.y - q[1]) < 1.6 * r);
+  const out = dets.filter((d) => onSite(d) || !inRack(d)); let added = 0;
   for (const site of fin) {
     if (dets.some((d) => Math.hypot(d.x - site[0], d.y - site[1]) < 0.9 * r)) continue;
     const px = site[0] * vision.s, py = site[1] * vision.s, feat = vision.features(px, py), scores = classify(feat);

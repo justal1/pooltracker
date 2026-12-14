@@ -5,6 +5,8 @@ import { Game } from './rules.js';
 import { TABLES } from './sim.js';
 import { AimTracker } from './aim.js';
 import { completeRack } from './rack.js';
+import { BALLSET, setBallSet } from './ballset.js';
+import { classify } from './vision.js';
 import { TableModel } from './model.js';
 import { PhysicsFitter } from './calib.js';
 import { TableAudit } from './audit.js';
@@ -64,6 +66,42 @@ export class Pipeline {
   }
 
   /** (Re)initialise identities from the current frame, e.g. a freshly racked table. */
+  /** Auto ball set: a spots-and-stripes set has exactly one white ball. Three or more white-looking balls means reds and yellows
+   *  (the cream yellows read as white under bright light). Rescore the detections under the chosen set. */
+  pickBallSet(dets) {
+    const live = dets.filter((d) => d.feat && !d.weak);
+    // spots and stripes have blue, green and purple balls; a reds-and-yellows set never does
+    const other = live.filter((d) => d.feat.chroma > 0.25 && ((d.feat.hue > 215 && d.feat.hue < 305) || (d.feat.hue > 95 && d.feat.hue < 165))).length;
+    const whites = live.filter((d) => classify(d.feat, 'us')[0] > 0.5).length;
+    const reds = live.filter((d) => d.feat.chroma > 0.1 && (d.feat.hue > 315 || d.feat.hue < 12)).length;
+    const pick = other >= 2 ? 'us' : (whites >= 3 || (reds >= 2 && other === 0)) ? 'uk' : (other === 0 && BALLSET.name === 'uk') ? 'uk' : 'us';
+    this.autoSet = pick;
+    if (pick === BALLSET.name) return;
+    setBallSet(pick);
+    for (const d of dets) if (d.feat) { d.scores = classify(d.feat); let mx = 0; for (const v of d.scores) if (v > mx) mx = v; d.best = mx; d.weak = mx < 0.08; }
+  }
+
+  /** Is the picture still of the table, at about the brightness we calibrated at? Returns {ok, comp}: ok=false means hold everything;
+   *  comp=true means exposure has drifted and the picture was rescaled to match. */
+  sceneCheck(v) {
+    const { ww, wh, data } = v, n = ww * wh, R = [], G = [], B = [];
+    for (let p = 0; p < n; p += 37) { const o = p * 4; R.push(data[o]); G.push(data[o + 1]); B.push(data[o + 2]); }
+    const med = (a) => Float32Array.from(a).sort()[a.length >> 1], m = [med(R), med(G), med(B)], sum = (m[0] + m[1] + m[2]) || 1, cr = [m[0] / sum, m[1] / sum];
+    if (!this.sceneRef) { this.sceneRef = { m, cr, sum }; return { ok: true, comp: false }; }
+    const ref = this.sceneRef, ratio = sum / ref.sum, dc = Math.hypot(cr[0] - ref.cr[0], cr[1] - ref.cr[1]);
+    this.sceneRatio = ratio;
+    if (dc > 0.045 || ratio < 0.5 || ratio > 2.0) return { ok: false, comp: false };       // covered, or something that is not cloth fills the view
+    if (ratio < 0.9 || ratio > 1.1) {
+      const g = [ref.m[0] / (m[0] || 1), ref.m[1] / (m[1] || 1), ref.m[2] / (m[2] || 1)];
+      for (let p = 0; p < n; p++) { const o = p * 4; data[o] = Math.min(255, data[o] * g[0]); data[o + 1] = Math.min(255, data[o + 1] * g[1]); data[o + 2] = Math.min(255, data[o + 2] * g[2]); }
+      return { ok: true, comp: true };
+    }
+    ref.m = ref.m.map((q, i) => q + 0.01 * (m[i] - q)); ref.sum = ref.m[0] + ref.m[1] + ref.m[2]; ref.cr = [ref.m[0] / ref.sum, ref.m[1] / ref.sum];
+    return { ok: true, comp: false };
+  }
+
+  /** Remember what the empty table looks like (cloth, lighting, glare) so the foreground mask is measured against it. */
+  captureEmpty(img) { this.vision.warp(img); this.vision.updateCloth(); return this.vision.captureEmpty(); }
   /** Look at the table without starting: how many balls, whether a hand/cue is in view, and whether the balls are the same as the last look. */
   probeStart(img) {
     this.vision.warp(img); this.vision.updateCloth();
@@ -77,14 +115,16 @@ export class Pipeline {
     this.vision.warp(img);
     this.vision.updateCloth();
     let dets = this.vision.detect();
-    const rk = completeRack(dets, this.vision, BALL_R); dets = rk.dets; this.rackFit = rk.fit;
-    const ids = this.tracker.init(dets, t, rk.fit && rk.fit.matched >= 12 ? rk.centre : -1); this.startCount = ids.length; this.model.reset(); this.audit.reset();
+    if (this.ballSetMode === 'auto') this.pickBallSet(dets);
+    const rk = completeRack(dets, this.vision, BALL_R); dets = rk.dets; this.rackFit = rk.fit; this.rackWhy = rk.why;
+    if (BALLSET.name === 'uk') ukRelabel(dets);
+    const ids = this.tracker.init(dets, t, rk.fit && rk.fit.matched >= 12 ? rk.centre : -1); this.startCount = ids.length; this.tracker.markCueAmbiguity(BALLSET.name === 'uk'); this.model.reset(); this.audit.reset();
     this.game.reset();
     this.results = []; this.log = [];
     this.practice = { shots: 0, pots: 0, streak: 0, best: 0, scratches: 0, cleared: null };
     if (this.drill) { this.drill.attempts = 0; this.drill.made = 0; this.drill.zoneHits = 0; this.drill.last = null; }
     this.stats = { shots: 0, pots: 0, fouls: 0, maxSpeed: 0, hits: 0 };
-    this.started = true; this.pendingRack = false; this.lastDets = dets;
+    this.started = true; this.pendingRack = false; this.lastDets = dets; this.sceneRef = null; this.held = false; this.settle = 0;
     this.addLog(t, `Tracking started: ${ids.length} balls identified`);
     return { dets, ids };
   }
@@ -151,14 +191,33 @@ export class Pipeline {
     this.frameNo++;
     const v = this.vision;
     v.warp(img);
-    if (this.frameNo % 150 === 0 && !this.tracker.anyMoving()) v.updateCloth();
+    // the player covers the lens, or the phone's auto-exposure lurches: nothing we would read off this picture is the table
+    const sc = this.started ? this.sceneCheck(v) : { ok: true, comp: false };
+    if (!sc.ok) {
+      this.held = true; this.settle = 18; this.heldFrames = (this.heldFrames || 0) + 1;
+      return { dets: [], events: [], results: [], held: true };
+    }
+    if (this.held) { this.held = false; this.tracker.reanchor = true; this.tracker.stillFrames = 0; this.tracker.cand = {}; this.audit.reset(); this.addLog(t, `View clear again after ${(this.heldFrames / 30).toFixed(1)} s: carrying on from what was on the table`, 'info'); this.heldFrames = 0; }
+    if (sc.comp) { this.settle = Math.max(this.settle || 0, 36); this.compSeen = true; }
+    else if (this.settle > 0) this.settle--;
+    if (this.frameNo % 150 === 0 && !this.tracker.anyMoving() && !this.settle) v.updateCloth();
     let dets = v.detect();
     if (this.dropRate) dets = dets.filter(() => Math.random() >= this.dropRate);     // stress test: pretend the camera misses some balls each frame
     this.lastDets = dets;
+    this.tracker.restScale = v.par ? 2.4 : 1;        // tilted view: stopped balls wobble by millimetres, not tenths of one
+    // stay quiet until the picture has actually stopped changing: while the exposure settles, ball centres slide by centimetres and would look like shots
+    if (this.compSeen) { this.qwait = 90; this.compSeen = false; }
+    else if (this.qwait > 0) {
+      const snap = this.tracker.tracks.filter((tr) => tr.status === 'active').map((tr) => [tr.id, tr.x, tr.y]);
+      (this._qh ||= []).push(snap); if (this._qh.length > 10) this._qh.shift();
+      let drift = 0; if (this._qh.length >= 10) for (const [id, x, y] of this._qh[0]) { const q = this._qh[9].find((a) => a[0] === id); if (q) drift = Math.max(drift, Math.hypot(q[1] - x, q[2] - y)); }
+      this.qwait = this._qh.length >= 10 && drift < 0.004 && Math.abs((this.sceneRatio || 1) - 1) < 0.03 ? 0 : this.qwait - 1;
+    } else this._qh = null;
+    this.tracker.quiet = !!(this.settle || this.qwait > 0);
     const events = this.tracker.update(dets, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
     this.model.update(this.tracker, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
     if (this.fitting !== false) this.fitter.observe(this.tracker, t);
-    if (this.auditing !== false) for (const e of this.audit.update(this, dets, t)) {
+    if (this.auditing !== false && !this.settle) for (const e of this.audit.update(this, dets, t)) {
       events.push(e);
       if (e.kind === 'remove') this.addLog(t, `Table check: ball ${e.id === 0 ? '(cue)' : e.id} is not on the table (nothing there), removed`, 'info');
       else if (e.kind === 'move') this.addLog(t, `Table check: ball ${e.id === 0 ? '(cue)' : e.id} was not where I thought, moved it`, 'info');
@@ -191,6 +250,7 @@ export class Pipeline {
     for (const e of events) {
       if (e.type === 'hit') { this.stats.hits++; }
       if (e.type === 'pot') { this.stats.pots++; this.addLog(e.t, `Ball ${e.id === 0 ? '(cue)' : e.id} potted, pocket ${e.pocket}`, 'pot'); }
+      if (e.type === 'cueBound') this.addLog(e.t, 'Cue ball identified: it is the white ball that was struck first', 'info');
       if (e.type === 'idfix') this.addLog(e.t, `Corrected ball identities: ${e.ids.map((i) => (i === 0 ? 'cue' : i)).join(', ')}`, 'info');
       if (e.type === 'disturbed') {
         const handOk = e.id === 0 && (this.mode === 'practice' || this.game.ballInHand || this.tracker.breakPending);
@@ -226,4 +286,14 @@ export class Pipeline {
     }
     return out;
   }
+}
+
+
+/** UK set: the cue ball and the yellows are all "white" under strong light. There is exactly one cue ball, so among the whitish balls the
+ *  coolest (least cream) one is the cue and the rest are yellows. */
+function ukRelabel(dets) {
+  const white = dets.filter((d) => d.feat && !d.weak && d.feat.white >= 0.4 && Math.max(d.scores[0], d.scores[9]) > 0.15 && Math.max(...d.scores.slice(1, 8)) < 0.3);
+  if (!white.length) return;
+  white.sort((a, b) => (a.feat.cream + a.feat.warm) - (b.feat.cream + b.feat.warm));
+  white.forEach((d, i) => { d.scores = new Float32Array(16); if (i === 0) d.scores[0] = 1; else for (let k = 9; k <= 15; k++) d.scores[k] = 0.9; d.best = 1; });
 }

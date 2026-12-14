@@ -4,7 +4,7 @@ import { SimGame, TABLES, REAL_PHYSICS, setPhysics } from './sim.js';
 import { profiles, learnBalls, scaleCheck } from './calib.js';
 import { SimCamera } from './render.js';
 import { Pipeline } from './pipeline.js';
-import { BALLS, ballCss, BALL_R } from './ballset.js';
+import { BALLS, ballCss, BALL_R, BALLSET, setBallSet } from './ballset.js';
 import { straighten } from './geometry.js';
 import { predictAim } from './predict.js';
 import { Profiles } from './profiles.js';
@@ -36,7 +36,7 @@ const S = {
 const raw = $('raw'), top = $('top'), rctx = raw.getContext('2d'), tctx = top.getContext('2d');
 const CLIP = new ClipRecorder(raw, top);
 const BUG = new BugCapture();
-const APP_VERSION = 'v7';
+const APP_VERSION = 'v8';
 S.capCtx = S.capCanvas.getContext('2d', { willReadFrequently: true });
 
 // ------------------------------------------------------------------------------------------ setup
@@ -48,6 +48,7 @@ function makePipe() {
   S.pipe = new Pipeline(S.table, { vision: { warpW: S.quality, cushion: (+$('numCushion').value || 50) / 1000 } });
   S.pipe.game.players[0].name = $('nm0').value; S.pipe.game.players[1].name = $('nm1').value;
   S.logCount = -1;
+  S.pipe.ballSetMode = S.setMode || 'auto';
   S.pipe.priorApp = S.priorApp || null; S.pipe.tracker.priorApp = S.priorApp || null;
 }
 
@@ -182,6 +183,23 @@ function loadVideo(file) {
 }
 
 /** Copy the current video frame into an ImageData at the chosen working width. */
+/** Contrast option for pale cloth: white balls on light-blue or bright cloth barely differ from it. Darkening the mid-tones (a gamma curve
+ *  fitted to the cloth's own brightness) pulls the cloth down while white stays white, so balls stand out from it. Off / Auto / Strong. */
+function enhance(img) {
+  const mode = $('selEnh') ? $('selEnh').value : 'off'; if (mode === 'off') { S.enhG = 1; return img; }
+  const target = mode === 'strong' ? 0.42 : 0.6, e = S.enh || (S.enh = { n: 0, g: 1, lut: null });
+  if (e.n++ % 20 === 0 || !e.lut) {
+    const w = img.width, h = img.height, d = img.data, vs = [];
+    for (let y = Math.floor(h * 0.3); y < h * 0.7; y += 4) for (let x = Math.floor(w * 0.3); x < w * 0.7; x += 4) { const i = (y * w + x) * 4; vs.push(Math.max(d[i], d[i + 1], d[i + 2])); }
+    vs.sort((a, b) => a - b); const v = Math.min(0.98, Math.max(0.05, vs[vs.length >> 1] / 255));
+    const g = v > target ? Math.min(3, Math.log(target) / Math.log(v)) : 1;
+    e.g = e.lut ? e.g + (g - e.g) * 0.4 : g; e.lut = new Uint8ClampedArray(256); for (let k = 0; k < 256; k++) e.lut[k] = Math.round(255 * Math.pow(k / 255, e.g));
+  }
+  S.enhG = e.g;
+  const d = img.data, lut = e.lut; for (let i = 0; i < d.length; i += 4) { d[i] = lut[d[i]]; d[i + 1] = lut[d[i + 1]]; d[i + 2] = lut[d[i + 2]]; }
+  return img;
+}
+
 function grabVideo() {
   const v = S.video;
   if (!v.videoWidth || v.readyState < 2) return null;
@@ -194,9 +212,9 @@ function grabVideo() {
   const img = x.getImageData(0, 0, w, h);
   if (S.fish && S.fish.on) {            // wide-angle lens: undo the barrel distortion so the cushions are straight again
     const key = `${w}x${h}@${S.fish.k}`; if (S.fishKey !== key) { S.fishMap = makeUndistortMap(w, h, S.fish.k); S.fishKey = key; }
-    return undistort(img, S.fishMap);
+    return enhance(undistort(img, S.fishMap));
   }
-  return img;
+  return enhance(img);
 }
 
 // ------------------------------------------------------------------------------------------ calibration
@@ -332,7 +350,7 @@ function drawRaw() {
 function ballDisc(c, x, y, r, id, alpha = 1) {
   const def = BALLS[id]; c.save(); c.globalAlpha = alpha;
   c.beginPath(); c.arc(x, y, r, 0, 7); c.clip();
-  if (def.type === 'stripe') { c.fillStyle = '#f2efe6'; c.fillRect(x - r, y - r, 2 * r, 2 * r); c.fillStyle = ballCss(id); c.fillRect(x - r, y - r * 0.52, 2 * r, r * 1.04); }
+  if (def.type === 'stripe' && !def.plain) { c.fillStyle = '#f2efe6'; c.fillRect(x - r, y - r, 2 * r, 2 * r); c.fillStyle = ballCss(id); c.fillRect(x - r, y - r * 0.52, 2 * r, r * 1.04); }
   else { c.fillStyle = ballCss(id); c.fillRect(x - r, y - r, 2 * r, 2 * r); }
   const g = c.createRadialGradient(x - r * 0.35, y - r * 0.4, r * 0.1, x, y, r);
   g.addColorStop(0, 'rgba(255,255,255,.45)'); g.addColorStop(0.35, 'rgba(255,255,255,0)'); g.addColorStop(1, 'rgba(0,0,0,.38)');
@@ -613,14 +631,14 @@ function drawTop() {
 }
 
 // ------------------------------------------------------------------------------------------ game / stats UI
-function ballIcon(id, down) { const sp = document.createElement('span'); sp.className = 'ball' + (id === 0 ? ' cue' : '') + (down ? ' down' : ''); sp.dataset.n = id; const def = BALLS[id]; const col = ballCss(id); sp.style.background = def.type === 'stripe' ? `linear-gradient(#f2efe6 0 25%, ${col} 25% 75%, #f2efe6 75%)` : col; return sp; }
+function ballIcon(id, down) { const sp = document.createElement('span'); sp.className = 'ball' + (id === 0 ? ' cue' : '') + (down ? ' down' : ''); sp.dataset.n = id; const def = BALLS[id]; const col = ballCss(id); sp.style.background = def.type === 'stripe' && !def.plain ? `linear-gradient(#f2efe6 0 25%, ${col} 25% 75%, #f2efe6 75%)` : col; return sp; }
 
 function renderGame() {
   const g = S.pipe.game;
   for (let i = 0; i < 2; i++) {
     const p = g.players[i];
     $('pl' + i).classList.toggle('turn', g.current === i && !g.over);
-    $('gr' + i).textContent = (g.breakDone ? '' : 'Break · ') + (p.group ? (p.group === 'solids' ? 'Solids (1–7)' : 'Stripes (9–15)') : 'Open table') + (g.winner === i ? ' · winner' : '');
+    $('gr' + i).textContent = (g.breakDone ? '' : 'Break · ') + (p.group ? (BALLSET.name === 'uk' ? (p.group === 'solids' ? 'Reds' : 'Yellows') : (p.group === 'solids' ? 'Solids (1–7)' : 'Stripes (9–15)')) : 'Open table') + (g.winner === i ? ' · winner' : '');
     const rk = $('rk' + i); rk.innerHTML = '';
     if (p.group) { for (const id of g.groupIds(p.group)) rk.appendChild(ballIcon(id, g.down.has(id))); rk.appendChild(ballIcon(8, g.down.has(8))); }
   }
@@ -828,6 +846,19 @@ function wireBug() {
     const blob = await BUG.bundle({ app: 'test', note: 'selftest' }), u8 = new Uint8Array(await blob.arrayBuffer()); let bin = ''; for (let i = 0; i < u8.length; i += 8192) bin += String.fromCharCode(...u8.subarray(i, i + 8192));
     const pre = document.createElement('pre'); pre.id = 'bugzip'; pre.textContent = btoa(bin); document.body.appendChild(pre);
   }, 2500);
+  { const a = $('selEnh'), b = $('selEnh2'); const sync = (from, to) => () => { to.value = from.value; try { localStorage.setItem('pb.enh', from.value); } catch (e) { /* ignore */ } };
+    try { const v = localStorage.getItem('pb.enh'); if (v) { a.value = v; b.value = v; } } catch (e) { /* ignore */ }
+    a.onchange = sync(a, b); b.onchange = sync(b, a); }
+  { const sel = $('selSet'); try { const v = localStorage.getItem('pb.set'); if (v) sel.value = v; } catch (e) { /* ignore */ }
+    const apply = () => { S.setMode = sel.value; try { localStorage.setItem('pb.set', sel.value); } catch (e) { /* ignore */ } if (sel.value !== 'auto') setBallSet(sel.value); if (S.pipe) S.pipe.ballSetMode = sel.value; if (S.pipe && S.pipe.started) renderGame(); };
+    sel.onchange = apply; S.setMode = sel.value; if (sel.value !== 'auto') setBallSet(sel.value); }
+  $('btnEmpty').onclick = () => {
+    if (!S.img || !S.pipe) { flash('Load the video or start the camera first.'); return; }
+    if (!S.pipe.calibrated) autoDetect();
+    const ok = S.pipe.captureEmpty(S.img);
+    $('emptyMsg').textContent = ok ? ' saved: the mask now compares against this' : '';
+    flash(ok ? 'Empty table saved. Make sure no balls were on it.' : 'Could not capture: calibrate the table first.');
+  };
   $('bugSave').onclick = saveReport; $('bugFab').onclick = saveReport;
   $('bugOn').onchange = () => { BUG.enabled = $('bugOn').checked; if (!BUG.enabled) BUG.clear(); };
 }
