@@ -95,6 +95,10 @@
         <div class="controls vidonly hide" style="margin-top:10px">
           <input type="file" id="fileVid" accept="video/*">
           <button class="btn" id="btnVidPlay">Play / pause</button>
+          <label title="Play slower. The app still reads every frame the file has, so a slower speed is only for watching">Speed <select id="selVidSpeed"><option value="1">1×</option><option value="0.5">½×</option><option value="0.25">¼×</option><option value="0.1">⅒×</option></select></label>
+          <button class="btn" id="btnVidStep" title="Pause and move one frame forward">Step ▸</button>
+          <label title="Read every frame of the file one by one, as fast as the device manages (not in real time): the most precise way to follow fast shots"><input type="checkbox" id="chkVidAll"> Every frame</label>
+          <label title="If the file was filmed in slow motion and plays back slowed down, say by how much, so ball speeds and shot times come out right">Filmed slow-mo <select id="selVidSlo"><option value="1">no</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></label>
         </div>
         <div class="controls camonly vidonly hide" style="margin-top:10px"><label title="Helps when white balls sit on pale cloth: darkens the cloth so the balls stand out">Contrast <select id="selEnh"><option value="off">Off</option><option value="auto">Auto</option><option value="strong">Strong</option></select></label></div>
         <p class="hint camonly vidonly hide" id="camHint">Mount the phone or camera directly above the table, looking straight down, so all four cushions are in view. Good even lighting helps. Press <b>Auto-detect table</b>, nudge the green corner handles onto the cushion noses if needed, set the balls out, then <b>Start / re-rack</b>.</p>

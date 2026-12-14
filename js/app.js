@@ -178,7 +178,7 @@ function stopCamera() {
 function loadVideo(file) {
   if (!file) return;
   stopCamera();
-  S.video.src = URL.createObjectURL(file); S.video.loop = true; S.video.muted = true; S.videoLoaded = true; S.autoStart = true; if (S.pipe) S.pipe.started = false; syncTap();
+  S.video.src = URL.createObjectURL(file); S.video.loop = true; S.video.muted = true; S.video.playbackRate = +$('selVidSpeed').value || 1; S.videoLoaded = true; S.stepAll = false; $('chkVidAll').checked = false; watchFrames(); S.autoStart = true; if (S.pipe) S.pipe.started = false; syncTap();
   S.video.play().then(() => { $('rawMsg').textContent = ''; S.firstFrame = true; });
 }
 
@@ -264,16 +264,31 @@ function frameSim(now) {
   if (S.acc > 400) S.acc = 0;
 }
 
+/** Ask the browser to tell us about every frame it shows, with the frame's own time: then each frame of the file is read once, at any playback speed. */
+function watchFrames() {
+  const v = S.video;
+  if (S.rvfc || !v.requestVideoFrameCallback) return;
+  S.rvfc = true;
+  const cb = (_now, md) => {
+    S.vfNew = true; S.vfT = md.mediaTime;
+    if (S.vfLast != null) { const d = md.mediaTime - S.vfLast; if (d > 0.002 && d < 0.5) S.vfDt = S.vfDt ? 0.8 * S.vfDt + 0.2 * d : d; }
+    S.vfLast = md.mediaTime; v.requestVideoFrameCallback(cb);
+  };
+  v.requestVideoFrameCallback(cb);
+}
+
 function frameVideo(now) {
   const v = S.video;
   if (S.mode === 'camera' && !S.stream) return;
-  if (S.mode === 'video' && v.paused && !S.firstFrame) return;
-  if (now < S.nextGrab) return;
+  const byFrame = S.mode === 'video' && S.rvfc;      // a video file is read frame by frame, as the browser shows them
+  if (S.mode === 'video' && v.paused && !S.firstFrame && !(byFrame && S.vfNew)) return;
+  if (byFrame) { if (!S.vfNew && !S.firstFrame) return; } else if (now < S.nextGrab) return;
   const img = grabVideo(); if (!img) return;
+  S.vfNew = false;
   const first = S.firstFrame; S.firstFrame = false;
   if (!S.img || S.img.width !== img.width || S.img.height !== img.height) { S.img = img; autoDetect(); } else S.img = img;
   S.nextGrab = now + (S.procMs > 28 ? S.procMs * 1.1 : 30);
-  const t = S.mode === 'video' ? v.currentTime : now / 1000;
+  const t = S.mode === 'video' ? (byFrame && S.vfT != null ? S.vfT : v.currentTime) / (+$('selVidSlo').value || 1) : now / 1000;
   const t0 = performance.now();
   if (S.pipe.started) {
     if (S.mode === 'video' && S.pipe.tracker.t !== null && t < S.pipe.tracker.t - 0.3) { S.pipe.start(img, t); flash('Video looped: tracking restarted.'); }
@@ -291,6 +306,11 @@ function frameVideo(now) {
       if (S.autoOk >= 4) { S.autoStart = false; S.autoN = 0; S.autoOk = 0; startTracking(); }
     }
   } else if (S.pipe.started || S.mode !== 'video') { S.autoStart = false; S.autoN = 0; S.autoOk = 0; }
+  if (S.stepAll && S.mode === 'video') {       // "Every frame": go on to the next frame as soon as this one is done
+    const dt = S.vfDt || 1 / 30;
+    if (v.currentTime + dt >= v.duration - 0.01) { S.stepAll = false; $('chkVidAll').checked = false; flash('Reached the end of the video.'); }
+    else v.currentTime += dt;
+  }
   tick();
 }
 
@@ -1046,7 +1066,10 @@ function wire() {
   $('logo').onclick = () => playIntro();
   $('btnFlip').onclick = () => { S.flip = !S.flip; S.img = null; };
   $('fileVid').onchange = (e) => loadVideo(e.target.files[0]);
-  $('btnVidPlay').onclick = () => { if (S.video.paused) S.video.play(); else S.video.pause(); };
+  $('btnVidPlay').onclick = () => { S.stepAll = false; $('chkVidAll').checked = false; if (S.video.paused) S.video.play(); else S.video.pause(); };
+  $('selVidSpeed').onchange = () => { S.video.playbackRate = +$('selVidSpeed').value || 1; };
+  $('btnVidStep').onclick = () => { S.stepAll = false; $('chkVidAll').checked = false; S.video.pause(); S.video.currentTime = Math.min(S.video.duration || 1e9, S.video.currentTime + (S.vfDt || 1 / 30)); };
+  $('chkVidAll').onchange = () => { S.stepAll = $('chkVidAll').checked; if (S.stepAll) { S.video.pause(); S.video.currentTime += S.vfDt || 1 / 30; } };
   for (const i of [0, 1]) $('nm' + i).oninput = () => { S.pipe.game.players[i].name = $('nm' + i).value; renderGame(); };
   $('btnExport').onclick = () => {
     const data = { exported: new Date().toISOString(), table: S.table, results: S.pipe.results.map((x) => ({ shot: x.rec, outcome: { foul: x.res.foul, reasons: x.res.reasons, message: x.res.message } })), log: S.pipe.log };
