@@ -218,8 +218,13 @@ function grabVideo() {
 }
 
 // ------------------------------------------------------------------------------------------ calibration
-function autoDetect() {
+function autoDetect(fresh) {
   if (!S.img) return;
+  if (fresh === true) S.profQuad = null;       // the Auto-detect button always looks again
+  if (S.profQuad && S.mode !== 'sim') {        // a saved table profile fixes the camera view: use it, and let the user nudge the corners as usual
+    const w = S.img.width, h = S.img.height, cal0 = S.pipe.calibrate(S.img, S.profQuad.map(([x, y]) => [x * w, y * h]));
+    if (cal0) { flash(`Using the saved view of “${profiles.active()}”. Press Auto-detect table to look again.`); S.pipe.started = false; return; }
+  }
   const cal = S.pipe.calibrate(S.img);
   if (S.mode !== 'sim') {            // can't see the whole table at this zoom? point at the wide / fisheye option
     const q = cal && S.pipe.vision.quad, w = S.img.width, h = S.img.height, edge = q && q.some((p) => p[0] < w * 0.01 || p[0] > w * 0.99 || p[1] < h * 0.01 || p[1] > h * 0.99);
@@ -956,11 +961,17 @@ function calApply(name) {
   if (p.table && TABLES[p.table] && p.table !== S.table) { S.table = p.table; $('selTable').value = p.table; if (S.mode === 'sim') setupSim(); else makePipe(); }
   setPhysics(p.physics); S.priorApp = p.balls && Object.keys(p.balls).length ? p.balls : null;
   if (S.pipe) { S.pipe.priorApp = S.priorApp; S.pipe.tracker.priorApp = S.priorApp; }
+  if (p.set) { const sel = $('selSet'); if (sel && sel.value !== p.set) { sel.value = p.set; sel.onchange && sel.onchange(); } }
+  S.profQuad = p.quad || null; if (p.quad) S.flip = !!p.flip;
+  if (S.profQuad && S.img && S.pipe) { const w = S.img.width, h = S.img.height; S.pipe.calibrate(S.img, S.profQuad.map(([x, y]) => [x * w, y * h])); S.pipe.started = false; }
   profiles.setActive(name); $('calName').value = name; calKv(); return true;
 }
 function calSaveProfile() {
   const name = ($('calName').value || '').trim() || 'My table';
-  profiles.save(name, { table: S.table, physics: { a: +REAL_PHYSICS.a.toFixed(4), b: REAL_PHYSICS.b, E: +REAL_PHYSICS.E.toFixed(3) }, balls: S.priorApp || {} });
+  // the camera view too (the four cushion corners as fractions of the picture) and the ball set, so a fixed camera over one table needs no set-up next time
+  const q = S.pipe && S.pipe.vision.quad, w = S.img && S.img.width, h = S.img && S.img.height;
+  const view = q && w ? { quad: q.map(([x, y]) => [+(x / w).toFixed(4), +(y / h).toFixed(4)]), flip: !!S.flip } : {};
+  profiles.save(name, { table: S.table, set: S.setMode || 'auto', physics: { a: +REAL_PHYSICS.a.toFixed(4), b: REAL_PHYSICS.b, E: +REAL_PHYSICS.E.toFixed(3) }, balls: S.priorApp || {}, ...view });
   profiles.setActive(name); $('calName').value = name; calKv(); flash(`Saved “${name}”`);
 }
 function calRollStatus() {
@@ -1044,7 +1055,7 @@ function wire() {
   wireNav(); wireBug(); wireCal(); wireProfiles(); wireMoved(); wireDrill(); wireClips();
   document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
   document.querySelectorAll('#viewSeg button').forEach((b) => b.addEventListener('click', () => { S.view = b.dataset.v; document.querySelectorAll('#viewSeg button').forEach((x) => x.classList.toggle('on', x === b)); }));
-  $('btnAuto').onclick = autoDetect;
+  $('btnAuto').onclick = () => autoDetect(true);
   $('btnStart').onclick = () => { if (S.mode === 'sim') { S.sim.newGame(); S.simT = 0; S.img = S.cam.render(); S.pipe = new Pipeline(S.table, { vision: { warpW: S.quality, cushion: 0.05 } }); S.pipe.calibrate(S.img); S.pipe.start(S.img, 0); S.pipe.game.players[0].name = $('nm0').value; S.pipe.game.players[1].name = $('nm1').value; } else startTracking(); };
   $('selTable').onchange = () => {
     S.table = $('selTable').value;
