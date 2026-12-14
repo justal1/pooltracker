@@ -5,7 +5,7 @@ import { Tracker } from './tracker.js';
 import { Game } from './rules.js';
 import { TABLES } from './sim.js';
 import { AimTracker } from './aim.js';
-import { completeRack } from './rack.js';
+import { completeRack, rackSites } from './rack.js';
 import { BALLSET, setBallSet } from './ballset.js';
 import { classify } from './vision.js';
 import { TableModel } from './model.js';
@@ -142,7 +142,7 @@ export class Pipeline {
     }
     if (BALLSET.name === 'uk') ukRelabel(dets, cueDet);
     const ids = this.tracker.init(dets, t, rk.fit && rk.fit.matched >= 12 ? rk.centre : -1); this.startCount = ids.length; this.tracker.markCueAmbiguity(BALLSET.name === 'uk' && !cueDet);       // known from the rack (the lone ball): nothing to guess this.model.reset(); this.audit.reset();
-    this.game.reset();
+    this.game.reset(); this.rackAcc = {}; this.rackLocked = false; this.protos = null; this.grpRun = {};
     this.results = []; this.log = [];
     this.practice = { shots: 0, pots: 0, streak: 0, best: 0, scratches: 0, cleared: null };
     if (this.drill) { this.drill.attempts = 0; this.drill.made = 0; this.drill.zoneHits = 0; this.drill.last = null; }
@@ -150,6 +150,82 @@ export class Pipeline {
     this.started = true; this.pendingRack = false; this.lastDets = dets; this.sceneRef = null; this.held = false; this.settle = 0;
     this.addLog(t, `Tracking started: ${ids.length} balls identified`);
     return { dets, ids };
+  }
+
+  /** UK rack: read every ball's colour over all the calm frames before the break, then decide red/yellow for the 14 balls together:
+   *  exactly 7 of each, and the two back corners of the triangle differ. A washed-out frame can't fool it, because one ball's score is an average. */
+  rackRead(events, t) {
+    const T = this.tracker;
+    if (events.some((e) => e.type === 'shotStart') || T.shot) {
+      this.rackLocked = true;
+      const ids = [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15].filter((i) => this.rackAcc[i] && this.rackAcc[i].n >= 3 && T.tracks[i].status === 'active');
+      if (ids.length !== 14) return;
+      const m = {}; for (const i of ids) m[i] = (this.rackAcc[i].r - this.rackAcc[i].y) / this.rackAcc[i].n;
+      const order = [...ids].sort((a, b) => m[b] - m[a]), red = new Set(order.slice(0, 7));
+      // back corners (sites 10 and 14 of the triangle) must be one red, one yellow
+      const f = this.rackFit, sites = rackSites(f.apex[0], f.apex[1], f.angleDeg * Math.PI / 180, T.r), corner = [10, 14].map((k) => ids.reduce((b, i) => (Math.hypot(T.tracks[i].restX - sites[k][0], T.tracks[i].restY - sites[k][1]) < Math.hypot(T.tracks[b].restX - sites[k][0], T.tracks[b].restY - sites[k][1]) ? i : b), ids[0]));
+      if (corner[0] !== corner[1] && red.has(corner[0]) === red.has(corner[1])) {
+        // flip the less certain corner and the least certain ball of the other colour, so the split stays 7 / 7
+        const weak = Math.abs(m[corner[0]]) < Math.abs(m[corner[1]]) ? corner[0] : corner[1], was = red.has(weak);
+        const other = ids.filter((i) => red.has(i) !== was && !corner.includes(i)).sort((a, b) => Math.abs(m[a]) - Math.abs(m[b]))[0];
+        if (other !== undefined) { if (was) { red.delete(weak); red.add(other); } else { red.add(weak); red.delete(other); } }
+      }
+      const proto = (list) => { const m = new Float32Array(7); let n = 0; for (const i of list) { const a = this.rackAcc[i]; if (!a || !a.nv) continue; for (let k = 0; k < 7; k++) m[k] += a.v[k] / a.nv; n++; } if (n) for (let k = 0; k < 7; k++) m[k] /= n; return m; };
+      const k8 = this.rackAcc[8], vk = new Float32Array(7); if (k8 && k8.n) for (let k = 0; k < 7; k++) vk[k] = k8.v[k] / k8.n;
+      const R = proto([...red]), Y = proto(ids.filter((i) => !red.has(i)));
+      if (k8 && k8.n >= 3) this.protos = { r: R, y: Y, k: vk, sd: Float32Array.from([0.25, 0.25, 0.2, 0.2, 0.2, 0.2, 0.15]) };
+      const wrongRed = ids.filter((i) => i > 8 && red.has(i)), wrongYel = ids.filter((i) => i < 8 && !red.has(i));
+      for (let k = 0; k < Math.min(wrongRed.length, wrongYel.length); k++) T.swapTracks(wrongRed[k], wrongYel[k]);
+      if (wrongRed.length) { events.push({ type: 'rackFix', t, swaps: wrongRed.length }); this.addLog(t, `Rack colours settled: ${wrongRed.length} ball${wrongRed.length > 1 ? 's' : ''} relabelled from the whole pre-break view`); }
+      return;
+    }
+    if (T.anyMoving()) return;
+    for (let i = 1; i <= 15; i++) {
+      if (i === 8) continue; const tr = T.tracks[i];
+      if (tr.status !== 'active' || tr.missing > 0 || !tr.det || !tr.det.feat) continue;
+      const sc = classify(tr.det.feat, 'uk'), a = this.rackAcc[i] || (this.rackAcc[i] = { r: 0, y: 0, n: 0 });
+      a.r += sc[1]; a.y += sc[9]; a.n++;
+    }
+    const c8 = T.tracks[8];
+    if (c8.status === 'active' && c8.missing === 0 && c8.det && c8.det.feat) { const a = this.rackAcc[8] || (this.rackAcc[8] = { n: 0, v: new Float32Array(7) }); a.n++; const v = featVec(c8.det.feat); for (let k = 0; k < 7; k++) a.v[k] += v[k]; }
+    for (let i = 1; i <= 15; i++) { const a = this.rackAcc[i]; const tr = T.tracks[i]; if (i === 8 || !a || tr.status !== 'active' || tr.missing > 0 || !tr.det || !tr.det.feat) continue; a.v = a.v || new Float32Array(7); const v = featVec(tr.det.feat); for (let k = 0; k < 7; k++) a.v[k] += v[k]; a.nv = (a.nv || 0) + 1; }
+  }
+
+  /** After the break the red/yellow/black numbers can end up on the wrong balls (they scatter faster than the frame rate can follow).
+   *  The rack gave us each group's colour; a settled ball that looks like the other group for many frames in a row swaps numbers with
+   *  a ball in the opposite situation. Reds and yellows are interchangeable inside a group, so only the group matters. */
+  regroup(events, t) {
+    if (this.noRegroup) return;
+    const T = this.tracker;
+    if (T.shot || T.bigMoving) { this.grpRun = {}; return; }
+    const group = (i) => (i === 8 ? 'k' : i < 8 ? 'r' : 'y'), want = {}, run = this.grpRun || (this.grpRun = {});
+    for (let i = 1; i <= 15; i++) {
+      const tr = T.tracks[i];
+      if (tr.status !== 'active' || tr.missing > 0 || !tr.rest || !tr.det || !tr.det.feat || tr.det.weak) { run[i] = 0; continue; }
+      const sc = classify(tr.det.feat, 'uk'), g = sc[8] > 0.6 ? 'k' : sc[1] > 0.6 ? 'r' : sc[9] > 0.45 ? 'y' : null;
+      if (g && g !== group(i)) { run[i] = (run[i] || 0) + 1; want[i] = g; } else run[i] = 0;
+    }
+    // a ball whose number belongs to the wrong group, with nobody visible to swap with: swap with a lost track of the right group
+    // (a ball that was potted or hidden), so the visible ball gets a number from its own group
+    const lost = (g) => T.tracks.filter((q) => q.id !== 0 && q.id !== 8 && group(q.id) === g && q.status === 'active' && q.missing > 8).sort((a, b) => b.missing - a.missing);
+    const ready = Object.keys(want).map(Number).filter((i) => run[i] >= 6);
+    // the black ball is wearing another number: it takes the 8 (whoever had the 8 then gets checked in the next rounds)
+    for (const i of ready) {
+      if (want[i] === 'k' || group(i) === 'k') continue;
+      const mate = ready.find((j) => j !== i && group(j) === want[i] && want[j] === group(i));
+      if (mate !== undefined) continue;
+      const ghost = lost(want[i])[0];
+      if (ghost && ghost.id !== i) { T.swapTracks(i, ghost.id); run[i] = 0; events.push({ type: 'regroup', t, a: i, b: ghost.id, ghost: true }); return; }
+    }
+    const t8 = T.tracks[8], isSlate = isSlateFeat;
+    const blk = ready.find((i) => want[i] === 'k' && i !== 8 && run[i] >= 12);
+    if (blk !== undefined && t8.status === 'active' && !(t8.missing === 0 && t8.det && isSlate(t8.det.feat)) && this.frameNo - (this.lastBlkSwap || -999) > 120) {
+      this.lastBlkSwap = this.frameNo; T.swapTracks(8, blk); run[8] = run[blk] = 0; events.push({ type: 'regroup', t, a: 8, b: blk }); return; }
+    for (const g of ['r', 'y', 'k']) for (const h of ['r', 'y', 'k']) {
+      if (g >= h) continue;
+      const a = ready.filter((i) => group(i) === g && want[i] === h), b = ready.filter((i) => group(i) === h && want[i] === g);
+      for (let k = 0; k < Math.min(a.length, b.length); k++) { T.swapTracks(a[k], b[k]); run[a[k]] = run[b[k]] = 0; events.push({ type: 'regroup', t, a: a[k], b: b[k] }); }
+    }
   }
 
   /** Start a drill: pot `ball` in `pocket` (0-5), optionally leaving the cue ball inside zone {x,y,r}. Needs the balls to be tracked. */
@@ -230,6 +306,10 @@ export class Pipeline {
     let dets = v.detect();
     if (this.dropRate) dets = dets.filter(() => Math.random() >= this.dropRate);     // stress test: pretend the camera misses some balls each frame
     this.tracker.bigMoving = !!v.bigMoving;
+    if (BALLSET.name === 'uk' && this.started && !this.tracker.shot && !this.tracker.anyMoving() && !v.bigMoving) {
+      // the black's big highlight often makes the detector doubt it ("weak"), though it is a solid, well-covered round blob: accept it
+      for (const d of dets) if (!d.hand && !d.big && isSlateFeat(d.feat) && (!d.weak || ((d.cov || 0) >= 0.9 && (d.votes || 0) >= 100))) { d.weak = false; d.scores = new Float32Array(16); d.scores[8] = 0.9; d.best = 0.9; d.slate = true; }
+    }
     if (v.bigMoving) dets = dets.filter((d) => !d.big && !d.hand);       // a person or a bag walking over the table is not a set of balls
     this.lastDets = dets;
     this.tracker.restScale = v.par ? 2.4 : 1;        // tilted view: stopped balls wobble by millimetres, not tenths of one
@@ -242,11 +322,20 @@ export class Pipeline {
       this.qwait = this._qh.length >= 10 && drift < 0.004 && Math.abs((this.sceneRatio || 1) - 1) < 0.03 ? 0 : this.qwait - 1;
     } else this._qh = null;
     this.tracker.quiet = !!(this.settle || this.qwait > 0);
-    const events = this.tracker.update(dets, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
+    // the cue ball has just vanished from where it was resting (struck: at speed it is a smear, not a circle): offer the tracker the smear as the cue ball in flight
+    let trackDets = dets;
+    const cue0 = this.tracker.tracks[0];
+    if (this.started && !this.settle && !v.bigMoving && cue0.status === 'active' && cue0.missing <= 6 && !this.noStreaks && (cue0.missing >= 1 || !dets.some((d) => !d.weak && Math.hypot(d.x - cue0.x, d.y - cue0.y) < 1.2 * this.tracker.r))) {
+      const sk = v.findStreaks([cue0.restX * v.s, cue0.restY * v.s]).filter((q) => Math.hypot(q.x - cue0.x, q.y - cue0.y) < 1.0 && !dets.some((d) => !d.weak && Math.hypot(d.x - q.x, d.y - q.y) < 0.8 * this.tracker.r));
+      if (sk.length) { this.streakLog = (this.streakLog || 0) + 1; trackDets = dets.concat(sk.slice(0, 1)); (this.streakEvents ||= []).push([t, sk[0].len / v.s]); }
+    }
+    const events = this.tracker.update(trackDets, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
     this.model.update(this.tracker, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
     if (this.fitting !== false) this.fitter.observe(this.tracker, t);
     if (room && room.valid && this.started && room.events.includes('arrive')) this.tracker.playerArrived(events, t);     // someone stepped up to the table: whatever was rolling has stopped
-    if (this.started && !this.settle && this.frameNo % 15 === 0) this.tracker.checkBlack(events, t);
+    if (this.started && !this.settle && this.frameNo % 3 === 0) this.tracker.checkBlack(events, t);
+    if (this.started && BALLSET.name === 'uk' && this.rackFit && !this.rackLocked) this.rackRead(events, t);
+    else if (this.started && BALLSET.name === 'uk' && !this.settle && this.frameNo % 2 === 0) this.regroup(events, t);
     if (this.auditing !== false && !this.settle && !v.bigMoving) for (const e of this.audit.update(this, dets, t)) {
       events.push(e);
       if (e.kind === 'remove') this.addLog(t, `Table check: ball ${e.id === 0 ? '(cue)' : e.id} is not on the table (nothing there), removed`, 'info');
@@ -322,6 +411,17 @@ export class Pipeline {
 
 /** UK set: the cue ball and the yellows are all "white" under strong light. There is exactly one cue ball, so among the whitish balls the
  *  coolest (least cream) one is the cue and the rest are yellows. */
+/** The black ball as it looks here: dark slate in nearly the cloth's own hue, no cream, not blown out. */
+function isSlateFeat(f) {
+  return !!f && f.lr !== undefined && classify(f, 'uk')[8] > 0.6;
+}
+
+/** A ball's colour as a small vector: hue-weighted saturation (x, y), chroma, white, cream, brightness, darkness. */
+function featVec(f) {
+  const h = (f.hue || 0) * Math.PI / 180;
+  return Float32Array.from([Math.cos(h) * f.sat, Math.sin(h) * f.sat, f.chroma, f.white, f.cream, f.val, f.dark]);
+}
+
 function ukRelabel(dets, cueDet = null) {
   const white = dets.filter((d) => d.feat && !d.weak && d.feat.white >= 0.4 && Math.max(d.scores[0], d.scores[9]) > 0.15 && Math.max(...d.scores.slice(1, 8)) < 0.3);
   if (!white.length) return;

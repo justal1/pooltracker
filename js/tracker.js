@@ -302,6 +302,19 @@ export class Tracker {
     return bd < 1e8 ? best : -1;
   }
 
+  /** A real collision pushes the two balls apart along the line through their centres: their velocity changes are opposed and
+   *  roughly along that line. Two balls that merely wobbled at once (noise at a low frame rate) fail this. */
+  impulseOk(A, B) {
+    const da = [A.rv[0] - A.rvPrev[0], A.rv[1] - A.rvPrev[1]], db = [B.rv[0] - B.rvPrev[0], B.rv[1] - B.rvPrev[1]];
+    const na = Math.hypot(da[0], da[1]), nb = Math.hypot(db[0], db[1]);
+    if (na < 1e-6 || nb < 1e-6) return true;
+    if ((da[0] * db[0] + da[1] * db[1]) / (na * nb) > 0.3) return false;               // both pushed the same way: not a collision
+    const dx = B.x - A.x, dy = B.y - A.y, dn = Math.hypot(dx, dy);
+    if (dn < 1e-6) return true;
+    const ca = Math.abs(da[0] * dx + da[1] * dy) / (na * dn), cb = Math.abs(db[0] * dx + db[1] * dy) / (nb * dn);
+    return Math.max(ca, cb) > 0.4;                                                       // at least one is pushed roughly along the centre line
+  }
+
   detectContacts(events, t, dt) {
     const r = this.r;
     const mv = this.tracks.filter((tr) => tr.status === 'active' && tr.missing === 0 && tr.prev);
@@ -320,6 +333,7 @@ export class Tracker {
       const bx = B.prev[0] - B.rv[0] * dt, by = B.prev[1] - B.rv[1] * dt;
       const ca = closestApproach(A.rest ? A.x : ax, A.rest ? A.y : ay, A.rvPrev[0], A.rvPrev[1], B.rest ? B.x : bx, B.rest ? B.y : by, B.rvPrev[0], B.rvPrev[1], dt);
       if (ca.d > 2 * r + 0.75 * r) continue;
+      if (!this.noImpulse && !this.impulseOk(A, B)) continue;
       const key = Math.min(A.id, B.id) * 16 + Math.max(A.id, B.id);
       if ((this.pairCool.get(key) ?? -9) > t - 0.12) continue;
       const rel = Math.hypot(A.rvPrev[0] - B.rvPrev[0], A.rvPrev[1] - B.rvPrev[1]);
@@ -419,16 +433,19 @@ export class Tracker {
   /** The black 8 is the one ball that is dark. If the track we call the 8 looks plainly bright while exactly one other resting ball looks black, the two
    *  identities got swapped somewhere (a rack that hid the 8, a collision at the break): put them back. Only acts on a clear, unique difference. */
   checkBlack(events, t) {
-    if (this.shot || this.anyMoving() || (this.stillFrames || 0) < 15 || BALLSET.name !== 'uk') { this.blkRun = 0; return; }
+    if (this.shot || this.anyMoving() || (this.stillFrames || 0) < 8 || BALLSET.name !== 'uk') { this.blkRun = 0; return; }
     const T = this.tracks, e8 = T[8];
-    if (e8.status !== 'active' || e8.missing > 0 || !e8.rest || !e8.app) { this.blkRun = 0; return; }
-    const bk = (tr) => (tr.app ? classify(tr.app, 'uk')[8] : 0);
+    if (e8.status !== 'active' || !e8.rest) { this.blkRun = 0; return; }
+    const seen = e8.missing === 0 && !!e8.app;                    // an 8 that cannot be seen (a ghost track) is no evidence for being the black
+    // on a settled table only: the black is a dark slate in nearly the cloth's own hue, with no cream in it (looser than the live classifier, which must not call a cue ball black)
+    const ss = (a, b, x) => { const u = Math.min(1, Math.max(0, (x - a) / (b - a))); return u * u * (3 - 2 * u); };
+    const bk = (tr) => { const f = tr.app; if (!f || f.chue === undefined) return 0; return Math.max(classify(f, 'uk')[8], (1 - ss(38, 62, f.chue)) * ss(0.12, 0.25, f.chroma) * (1 - ss(0.1, 0.25, f.cream)) * (1 - ss(0.6, 0.75, f.val)) * (1 - ss(0.7, 0.9, f.white))); };
     const cand = T.filter((tr) => tr.id !== 8 && tr.id !== 0 && tr.status === 'active' && tr.missing === 0 && tr.rest && tr.app).sort((a, b) => bk(b) - bk(a));
     if (!cand.length) { this.blkRun = 0; return; }
     const best = cand[0], second = cand[1] ? bk(cand[1]) : 0;
-    if (bk(e8) < 0.2 && bk(best) > 0.6 && bk(best) - second > 0.4) {
+    if ((!seen || bk(e8) < 0.2) && bk(best) > 0.6 && bk(best) - second > 0.4) {
       this.blkRun = (this.blkRun || 0) + 1;
-      if (this.blkRun >= 2) { this.blkRun = 0; this.swapTracks(8, best.id); events.push({ type: 'blackFix', t, from: best.id }); }
+      if (this.blkRun >= 3) { this.blkRun = 0; this.swapTracks(8, best.id); events.push({ type: 'blackFix', t, from: best.id }); }
     } else this.blkRun = 0;
   }
 

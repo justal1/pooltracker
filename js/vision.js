@@ -365,6 +365,71 @@ export class TableVision {
     this.clothReady = true;
   }
 
+  /** A fast ball is not a circle: at 14 fps a struck ball smears into a streak about a ball wide and several balls long. The circle finder never sees it, so
+   *  find it in the mask instead: an elongated, ball-wide, whitish blob that does not touch the table's edge (the cue stick comes in from the edge and is much
+   *  thinner). Returns pseudo-detections at the streak's middle, for the tracker to offer to a cue ball that has just vanished. */
+  findStreaks(ref = null) {
+    const { ww, wh, r } = this, n = ww * wh, D = 2 * r;
+    if (!this.fg2 || !this.data) return [];
+    // take the thin things (the cue stick is ~6 px wide, the smear of a struck ball a ball wide) out of the mask first: an opening with a 5 px window.
+    // Otherwise the smear stays joined to the stick tip and the whole shape looks like something that came in from the edge.
+    const K = 5, hK = 2, A1 = this.op1 && this.op1.length === n ? this.op1 : (this.op1 = new Uint8Array(n)), A2 = this.op2 && this.op2.length === n ? this.op2 : (this.op2 = new Uint8Array(n));
+    const slide = (src, dst, along, erode) => {
+      const outer = along === 0 ? wh : ww, inner = along === 0 ? ww : wh, stp = along === 0 ? 1 : ww, rowStep = along === 0 ? ww : 1;
+      for (let o = 0; o < outer; o++) {
+        const base = o * rowStep; let cnt = 0;
+        for (let i = 0; i < inner + hK; i++) {
+          if (i < inner) cnt += src[base + i * stp] ? 1 : 0;
+          if (i - K >= 0) cnt -= src[base + (i - K) * stp] ? 1 : 0;
+          const c = i - hK; if (c >= 0 && c < inner) dst[base + c * stp] = erode ? (cnt === K ? 1 : 0) : (cnt > 0 ? 1 : 0);
+        }
+      }
+    };
+    // only the white part of the foreground: the smear of the (white) cue ball is bright, the stick shaft it is joined to is dark
+    const A0 = this.op0 && this.op0.length === n ? this.op0 : (this.op0 = new Uint8Array(n)), dta = this.data, f0 = this.fg2;
+    for (let p = 0; p < n; p++) { if (!f0[p]) { A0[p] = 0; continue; } const o = p * 4, a = dta[o], b = dta[o + 1], c = dta[o + 2], mxv = a > b ? (a > c ? a : c) : (b > c ? b : c), mnv = a < b ? (a < c ? a : c) : (b < c ? b : c); A0[p] = mxv > 170 && (mxv - mnv) < 0.22 * mxv ? 1 : 0; }
+    slide(A0, A1, 0, true); slide(A1, A2, 1, true); slide(A2, A1, 0, false); slide(A1, A2, 1, false);
+    const fg2 = A2;
+    const vis = this.vis3 && this.vis3.length === n ? this.vis3 : (this.vis3 = new Uint8Array(n)); vis.fill(0);
+    const out = [];
+    for (let s0 = 0; s0 < n; s0 += 2) {
+      if (!fg2[s0] || vis[s0]) continue;
+      const idx = [s0]; vis[s0] = 1;
+      let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, mnx = 1e9, mxx = -1, mny = 1e9, mxy = -1;
+      for (let k = 0; k < idx.length; k++) {
+        const p = idx[k], x = p % ww, y = (p / ww) | 0;
+        sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y; if (x < mnx) mnx = x; if (x > mxx) mxx = x; if (y < mny) mny = y; if (y > mxy) mxy = y;
+        if (x > 0 && fg2[p - 1] && !vis[p - 1]) { vis[p - 1] = 1; idx.push(p - 1); }
+        if (x < ww - 1 && fg2[p + 1] && !vis[p + 1]) { vis[p + 1] = 1; idx.push(p + 1); }
+        if (y > 0 && fg2[p - ww] && !vis[p - ww]) { vis[p - ww] = 1; idx.push(p - ww); }
+        if (y < wh - 1 && fg2[p + ww] && !vis[p + ww]) { vis[p + ww] = 1; idx.push(p + ww); }
+      }
+      const A = idx.length; if (this.skDebug && A > 0.4 * D * D) this.skDebug.push(`A=${A} bbox=${mnx},${mny}-${mxx},${mxy}`);
+      if (A < 0.6 * D * D || A > 14 * D * D) continue;
+      if (mnx <= 2 || mny <= 2 || mxx >= ww - 3 || mxy >= wh - 3) continue;          // enters from the table's edge: the stick or an arm, not a ball
+      const mx = sx / A, my = sy / A, cxx = sxx / A - mx * mx, cyy = syy / A - my * my, cxy = sxy / A - mx * my;
+      const tr = cxx + cyy, det = Math.sqrt(Math.max(0, (cxx - cyy) * (cxx - cyy) / 4 + cxy * cxy)), l1 = tr / 2 + det, l2 = Math.max(0.01, tr / 2 - det);
+      const len = Math.sqrt(12 * l1), wid = Math.sqrt(12 * l2);
+      if (this.skDebug) this.skDebug.push(`   len=${len.toFixed(0)} wid=${wid.toFixed(0)} D=${D.toFixed(0)} fill=${(A / (len * wid)).toFixed(2)}`);
+      if (len < 2.4 * D || wid < 0.35 * D || wid > 1.6 * D || len / wid < 3 || A < 0.45 * len * wid) continue;
+      let wcount = 0;
+      for (let k = 0; k < idx.length; k += 3) { const o = idx[k] * 4, mxv = Math.max(this.data[o], this.data[o + 1], this.data[o + 2]), mnv = Math.min(this.data[o], this.data[o + 1], this.data[o + 2]); if (mxv > 158 && (mxv - mnv) < 0.3 * mxv) wcount++; }
+      const white = wcount / Math.ceil(A / 3); if (white < 0.4) continue;
+      const ang = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+      // the ball is at the leading end by the time the exposure closes: the end away from where it started (ref, in warp px), pulled in by a radius
+      let ex = mx, ey = my;
+      if (ref) { const dx = Math.cos(ang), dy = Math.sin(ang), e1 = [mx + dx * len / 2, my + dy * len / 2], e2 = [mx - dx * len / 2, my - dy * len / 2], far = Math.hypot(e1[0] - ref[0], e1[1] - ref[1]) > Math.hypot(e2[0] - ref[0], e2[1] - ref[1]) ? e1 : e2, ux = (mx - far[0]) / (len / 2), uy = (my - far[1]) / (len / 2); ex = far[0] + ux * r; ey = far[1] + uy * r; }
+      out.push({ px: ex, py: ey, len, wid, ang, white, area: A });
+    }
+    out.sort((a, b) => b.len - a.len);
+    const s = this.s;
+    return out.slice(0, 3).map((q) => {
+      const feat = this.features(q.px, q.py);
+      const scores = new Float32Array(16); scores[0] = 0.85;
+      return { px: q.px, py: q.py, x: q.px / s, y: q.py / s, feat, scores, best: 0.85, cov: 0.2, weak: false, votes: 0, streak: true, len: q.len, ang: q.ang };
+    });
+  }
+
   /** How deep (in warped pixels) is the strip of non-cloth along each border of the warped view? A tilted camera sees the cushion face and rail edge
    *  inside a quad that was drawn on the picture's cloth blob; the warped view shows exactly how far that is off, because the cloth must reach every border.
    *  For each side, bands of the border are compared with the cloth just inside (12-16% in): depth = where the pixels first match that cloth. */
@@ -718,7 +783,7 @@ export class TableVision {
   features(cx, cy) {
     const { ww, wh, data, r } = this, rr = r * 0.88, cr2 = r * r * 1.5;
     let n = 0, white = 0, dark = 0, chroma = 0, tint = 0, wsum = 0, wn = 0, dim = 0, lsat = 0, ln = 0, cream = 0;
-    const hist = new Float32Array(36), hs = [];
+    const hist = new Float32Array(36), hs = [], pr = [];
     const cr = r * 1.22, x0 = Math.max(0, Math.floor(cx - cr)), x1 = Math.min(ww - 1, Math.ceil(cx + cr)), y0 = Math.max(0, Math.floor(cy - cr)), y1 = Math.min(wh - 1, Math.ceil(cy + cr));
     for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
       const dx = x + 0.5 - cx, dy = y + 0.5 - cy, d2 = dx * dx + dy * dy;
@@ -726,7 +791,7 @@ export class TableVision {
       const o = (y * ww + x) * 4;
       if (d2 > rr * rr) continue;
       const [h, sa, v] = rgb2hsv(data[o], data[o + 1], data[o + 2]);
-      n++;
+      n++; if (d2 <= r * r * 0.36) pr.push(data[o], data[o + 1], data[o + 2]);
       if (v > 0.6) { wsum += ((data[o] + data[o + 1]) / 2 - data[o + 2]) / 255; wn++; }       // warmth of the lit part: cream/yellow > 0 > bluish white
       if (v < 0.42) dim++;
       if (v > 0.72) { lsat += sa; ln++; }
@@ -735,6 +800,10 @@ export class TableVision {
       else if (v < 0.22) dark++;
       else if (sa >= 0.35) { chroma++; hist[Math.floor(h / 10) % 36] += sa; hs.push(h, sa, v); }
     }
+    // the ball's real surface colour: the mean over the middle of its disc (a pale yellow has hardly any strongly saturated pixels, so the bucketed hue above says nothing about it)
+    let lr = 0, lg = 0, lb = 0;
+    if (pr.length) { for (let k = 0; k < pr.length; k += 3) { lr += pr[k]; lg += pr[k + 1]; lb += pr[k + 2]; } const c = pr.length / 3; lr /= c; lg /= c; lb /= c; }
+    const mr = lr, mg = lg, mb = lb;
     if (!n) return { white: 0, dark: 0, chroma: 0, tint: 0, hue: 0, sat: 0, val: 0, warm: 0, dim: 0, lsat: 0, cream: 0 };
     let bi = 0, bv = -1;
     for (let i = 0; i < 36; i++) { const v = hist[(i + 35) % 36] * 0.5 + hist[i] + hist[(i + 1) % 36] * 0.5; if (v > bv) { bv = v; bi = i; } }
@@ -743,27 +812,28 @@ export class TableVision {
     for (let k = 0; k < hs.length; k += 3) if (hueDist(hs[k], ph) < 30) { const a = hs[k] * Math.PI / 180; sc += Math.cos(a); sn_ += Math.sin(a); ss += hs[k + 1]; sv += hs[k + 2]; sn++; }
     let hue = ph;
     if (sn) { hue = Math.atan2(sn_, sc) * 180 / Math.PI; if (hue < 0) hue += 360; }
-    return { white: white / n, dark: dark / n, chroma: chroma / n, tint: tint / n, hue, sat: sn ? ss / sn : 0, val: sn ? sv / sn : 0, warm: wn ? wsum / wn : 0, dim: dim / n, lsat: ln ? lsat / ln : 0, cream: cream / (Math.PI * rr * rr), chue: this.clothHSV ? hueDist(hue, this.clothHSV[0]) : 180 };
+    return { white: white / n, dark: dark / n, chroma: chroma / n, tint: tint / n, hue, sat: sn ? ss / sn : 0, val: sn ? sv / sn : 0, warm: wn ? wsum / wn : 0, dim: dim / n, lsat: ln ? lsat / ln : 0, cream: cream / (Math.PI * rr * rr), chue: this.clothHSV ? hueDist(hue, this.clothHSV[0]) : 180, lr, lg, lb, mr, mg, mb };
   }
 }
 
 /** Likelihood-ish score (0..1) for each of the 16 ball classes. */
 export function classify(f, set = BALLSET.name) {
   const sc = new Float32Array(16);
-  if (set === 'uk') {
-    // reds (pink-red to red hues), yellows (cream to yellow: warm lit surface), black, white
-    const redHue = 1 - smoothstep(18, 45, Math.min(hueDist(f.hue, 345), 90)), warmHue = 1 - smoothstep(18, 40, hueDist(f.hue, 48));
-    const colour = smoothstep(0.0005, 0.004, f.chroma) * smoothstep(0.25, 0.35, f.sat);       // reds are often mostly pink highlight: even a little real chroma counts
-    const red = redHue * colour;
-    const yellow = Math.max(warmHue * colour, Math.max(smoothstep(0.045, 0.12, f.warm), smoothstep(0.02, 0.06, f.cream)) * smoothstep(0.3, 0.55, f.white + f.chroma)) * (1 - red);
-    // a black ball under a bright light is not dark: its shell is a dark slate that picks up the colour of the cloth, plus a big blown-out highlight.
-    // So: strongly coloured in (nearly) the cloth's own hue, with little white. Nothing else on the table looks like that, apart from shadows, which are not balls.
-    const slate = f.chue === undefined ? 0 : (1 - smoothstep(25, 45, f.chue)) * smoothstep(0.4, 0.6, f.chroma) * (1 - smoothstep(0.35, 0.55, f.white));
-    sc[8] = Math.max(smoothstep(0.35, 0.6, f.dark), smoothstep(0.2, 0.45, f.dim) * (1 - smoothstep(0.1, 0.25, f.chroma)), slate) * (1 - yellow) * (1 - red);
-    sc[0] = smoothstep(0.5, 0.78, f.white) * (1 - smoothstep(0.02, 0.07, f.warm)) * (1 - smoothstep(0.02, 0.06, f.cream)) * (1 - smoothstep(0.1, 0.3, f.chroma)) * (1 - red);
-    for (let i = 1; i <= 7; i++) { sc[i] = red * 0.9; sc[i + 8] = yellow * 0.9; }
+  if (set === 'uk' && f.lr !== undefined && f.lr + f.lg + f.lb > 0) {
+    // The real surface colour is trustworthy for red (violet-pink here) and for the black (dark slate blue). Pale yellows and the cue ball all blow out
+    // to near white, so for those the older, subtler cues (cream, warmth) stay in charge: if they were flattened, the tracker could no longer tell them apart.
+    const sc2 = classifyUkLegacy(f), [h, sa, v] = rgb2hsv(f.lr, f.lg, f.lb);
+    const violet = (h >= 215 && h <= 360) || h <= 25;
+    const red = violet ? smoothstep(0.14, 0.28, sa) * (1 - smoothstep(0.85, 0.97, v) * (1 - smoothstep(0.2, 0.3, sa))) : 0;
+    const black = (1 - red) * (h >= 183 && h <= 218 ? 1 : 0) * smoothstep(0.12, 0.2, sa) * (1 - smoothstep(0.68, 0.8, v)) * (1 - smoothstep(135, 160, f.mr));
+    const warm = smoothstep(20, 42, f.lr - f.lb);
+    for (let i = 1; i <= 7; i++) sc[i] = Math.max(sc2[i], red * 0.9) * (1 - black);
+    for (let i = 9; i <= 15; i++) sc[i] = sc2[i] * (1 - red) * (1 - black) + 0.9 * warm * (1 - red) * (1 - black) * (1 - sc2[i]);
+    sc[8] = Math.max(sc2[8] * (1 - red), black);
+    sc[0] = sc2[0] * (1 - black);
     return sc;
   }
+  if (set === 'uk') return classifyUkLegacy(f);
   sc[0] = smoothstep(0.5, 0.78, f.white) * (1 - smoothstep(0.015, 0.06, f.chroma));
   sc[8] = smoothstep(0.4, 0.65, f.dark) * (1 - smoothstep(0.15, 0.3, f.chroma));
   const colourOK = smoothstep(0.015, 0.09, f.chroma) * (1 - sc[0]) * (1 - sc[8]);
@@ -776,4 +846,20 @@ export function classify(f, set = BALLSET.name) {
     sc[i + 8] = m * pStripe;
   }
   return sc;
+}
+
+function classifyUkLegacy(f) {
+  const sc = new Float32Array(16);
+    // reds (pink-red to red hues), yellows (cream to yellow: warm lit surface), black, white
+    const redHue = 1 - smoothstep(18, 45, Math.min(hueDist(f.hue, 345), 90)), warmHue = 1 - smoothstep(18, 40, hueDist(f.hue, 48));
+    const colour = smoothstep(0.0005, 0.004, f.chroma) * smoothstep(0.25, 0.35, f.sat);       // reds are often mostly pink highlight: even a little real chroma counts
+    const red = redHue * colour;
+    const yellow = Math.max(warmHue * colour, Math.max(smoothstep(0.045, 0.12, f.warm), smoothstep(0.02, 0.06, f.cream)) * smoothstep(0.3, 0.55, f.white + f.chroma)) * (1 - red);
+    // a black ball under a bright light is not dark: its shell is a dark slate that picks up the colour of the cloth, plus a big blown-out highlight.
+    // So: strongly coloured in (nearly) the cloth's own hue, with little white. Nothing else on the table looks like that, apart from shadows, which are not balls.
+    const slate = f.chue === undefined ? 0 : (1 - smoothstep(25, 45, f.chue)) * smoothstep(0.4, 0.6, f.chroma) * (1 - smoothstep(0.35, 0.55, f.white));
+    sc[8] = Math.max(smoothstep(0.35, 0.6, f.dark), smoothstep(0.2, 0.45, f.dim) * (1 - smoothstep(0.1, 0.25, f.chroma)), slate) * (1 - yellow) * (1 - red);
+    sc[0] = smoothstep(0.5, 0.78, f.white) * (1 - smoothstep(0.02, 0.07, f.warm)) * (1 - smoothstep(0.02, 0.06, f.cream)) * (1 - smoothstep(0.1, 0.3, f.chroma)) * (1 - red);
+    for (let i = 1; i <= 7; i++) { sc[i] = red * 0.9; sc[i + 8] = yellow * 0.9; }
+    return sc;
 }

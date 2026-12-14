@@ -53,6 +53,11 @@ export function ballCss(id) {
 // engine only cares which group a ball belongs to, so the UK set reuses the same ids; reds within a group are interchangeable.
 export const BALLSET = { name: 'us' };
 const US_COLORS = BALLS.map((b) => b.color);
+/** What to print on a ball: UK reds/yellows have no numbers, so show R / Y (the cue ball C, the black 8). */
+export function ballLabel(id) {
+  if (BALLSET.name !== 'uk') return id === 0 ? 'C' : String(id);
+  return id === 0 ? 'C' : id === 8 ? '8' : id < 8 ? 'R' : 'Y';
+}
 export function setBallSet(name) {
   BALLSET.name = name === 'uk' ? 'uk' : 'us';
   for (const b of BALLS) {

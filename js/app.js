@@ -4,7 +4,7 @@ import { SimGame, TABLES, REAL_PHYSICS, setPhysics } from './sim.js';
 import { profiles, learnBalls, scaleCheck } from './calib.js';
 import { SimCamera } from './render.js';
 import { Pipeline } from './pipeline.js';
-import { BALLS, ballCss, BALL_R, BALLSET, setBallSet } from './ballset.js';
+import { BALLS, ballCss, BALL_R, BALLSET, setBallSet, ballLabel } from './ballset.js';
 import { straighten } from './geometry.js';
 import { predictAim } from './predict.js';
 import { Profiles } from './profiles.js';
@@ -498,7 +498,7 @@ function drawDrill(c, r) {
     for (const [id, pos] of [[0, d.home.cue], [d.ball, d.home.ball]]) {
       const t = S.pipe.tracker.tracks[id]; if (t.status === 'active' && Math.hypot(t.x - pos[0], t.y - pos[1]) < 0.012) continue;
       const [x, y] = toTop(pos[0], pos[1]); c.strokeStyle = '#ffb347'; c.fillStyle = 'rgba(255,179,71,.15)'; c.lineWidth = 2.5; c.setLineDash([5, 4]); c.beginPath(); c.arc(x, y, r * 1.15, 0, 7); c.fill(); c.stroke(); c.setLineDash([]);
-      c.fillStyle = '#ffb347'; c.font = `bold ${Math.round(r * 0.95)}px system-ui`; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(id === 0 ? 'C' : id, x, y);
+      c.fillStyle = '#ffb347'; c.font = `bold ${Math.round(r * 0.95)}px system-ui`; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(ballLabel(id), x, y);
     }
   }
   c.restore();
@@ -567,7 +567,7 @@ function drawTop() {
     c.save(); c.strokeStyle = '#ffb347'; c.fillStyle = 'rgba(255,179,71,.15)'; c.lineWidth = 2.5;
     c.setLineDash([5, 4]); c.beginPath(); c.moveTo(tx, ty); c.lineTo(fx, fy); c.stroke();
     c.beginPath(); c.arc(fx, fy, r * 1.15, 0, 7); c.fill(); c.stroke(); c.setLineDash([]);
-    c.fillStyle = '#ffb347'; c.font = `bold ${Math.round(r * 0.95)}px system-ui`; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(d.id === 0 ? 'C' : d.id, fx, fy);
+    c.fillStyle = '#ffb347'; c.font = `bold ${Math.round(r * 0.95)}px system-ui`; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(ballLabel(d.id), fx, fy);
     c.restore();
   }
   drawDrill(c, r);
@@ -579,7 +579,7 @@ function drawTop() {
   for (const bl of mdl.view()) {
     const [x, y] = toTop(bl.x, bl.y), unsure = bl.unsure;
     if (S.view === 'twin') ballDisc(c, x, y, r, bl.id, unsure ? 0.45 : 1);
-    else { c.fillStyle = 'rgba(0,0,0,.55)'; c.beginPath(); c.arc(x, y - r * 1.5, r * 0.7, 0, 7); c.fill(); c.fillStyle = '#fff'; c.font = `bold ${Math.round(r * 0.9)}px system-ui`; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(bl.id === 0 ? 'Q' : bl.id, x, y - r * 1.5 + 1); }
+    else { c.fillStyle = 'rgba(0,0,0,.55)'; c.beginPath(); c.arc(x, y - r * 1.5, r * 0.7, 0, 7); c.fill(); c.fillStyle = '#fff'; c.font = `bold ${Math.round(r * 0.9)}px system-ui`; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(bl.id === 0 ? 'Q' : ballLabel(bl.id), x, y - r * 1.5 + 1); }
     if (unsure) { c.setLineDash([4, 4]); c.strokeStyle = 'rgba(255,255,255,.55)'; c.lineWidth = 1.5; c.beginPath(); c.arc(x, y, r * 1.05, 0, 7); c.stroke(); c.setLineDash([]); if (bl.missT > 3) { c.fillStyle = '#fff'; c.font = `bold ${Math.round(r)}px system-ui`; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText('?', x, y); } }
     if (showVel && bl.mode === 'moving' && !unsure) { const k = 0.15; c.strokeStyle = '#ffd36b'; c.lineWidth = 2.5; c.beginPath(); c.moveTo(x, y); c.lineTo(x + bl.vx * k * s, y + bl.vy * k * s); c.stroke(); }
   }

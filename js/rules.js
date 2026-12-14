@@ -1,3 +1,4 @@
+import { BALLSET } from './ballset.js';
 // 8-ball rules engine (WPA-style, no called pockets). Fed by shot records, which are built from
 // either ground-truth sim events or the tracker's events, so both can be compared.
 
@@ -21,6 +22,9 @@ export function buildShotRecord(events, isBreak = false) {
 }
 
 const SOLIDS = [1, 2, 3, 4, 5, 6, 7], STRIPES = [9, 10, 11, 12, 13, 14, 15];
+/** Words for the commentary: UK balls are reds and yellows (no numbers), a US set is solids and stripes. */
+const groupWord = (g) => (BALLSET.name === 'uk' ? (g === 'solids' ? 'reds' : 'yellows') : g);
+const ballWord = (id) => (BALLSET.name === 'uk' && id !== 0 && id !== 8 ? (id < 8 ? 'red' : 'yellow') : String(id));
 const typeOf = (id) => (id === 8 ? 'eight' : id === 0 ? 'cue' : id < 8 ? 'solids' : 'stripes');
 
 export class Game {
@@ -90,7 +94,7 @@ export class Game {
         res.message = `${me.name} fouls on the break: ${reasons.join('; ')}`;
       } else if (pots.length) {
         res.continues = true; this.ballInHand = false;
-        res.message = `${me.name} breaks and pots ${pots.join(', ')}; table open`;
+        res.message = `${me.name} breaks and pots ${pots.map(ballWord).join(', ')}; table open`;
       } else {
         this.current = 1 - this.current; this.ballInHand = false;
         res.message = `${me.name} breaks, nothing falls`;
@@ -105,7 +109,7 @@ export class Game {
     else if (remBefore > 0) allowed = (i) => typeOf(i) === me.group;
     else allowed = (i) => i === 8;
     if (rec.firstContact == null) reasons.push('No ball contacted');
-    else if (!rec.inferredContact && !allowed(rec.firstContact)) reasons.push(`Wrong ball first (${rec.firstContact})`);       // a contact worked out afterwards from a pot or a moved ball is not evidence of which ball was hit first
+    else if (!rec.inferredContact && !allowed(rec.firstContact)) reasons.push(`Wrong ball first (${ballWord(rec.firstContact)})`);       // a contact worked out afterwards from a pot or a moved ball is not evidence of which ball was hit first
     if (rec.firstContact != null && !pots.length && !rec.railAfterContact) reasons.push('No rail after contact');
     if (scratch) reasons.push('Cue ball potted');
     const foul = reasons.length > 0;
@@ -142,7 +146,7 @@ export class Game {
       }
       if (!res.continues) this.current = 1 - this.current;
       res.message = pots.length
-        ? `${me.name} pots ${pots.join(', ')}${res.assigned ? ` (takes ${me.group})` : ''}${res.continues ? ', continues' : ', turn passes'}`
+        ? `${me.name} pots ${pots.map(ballWord).join(', ')}${res.assigned ? ` (takes ${groupWord(me.group)})` : ''}${res.continues ? ', continues' : ', turn passes'}`
         : `${me.name} misses, turn passes`;
     }
     res.next = this.current;
