@@ -416,6 +416,21 @@ export class Tracker {
     this.cueAmbig = null;
   }
 
+  /** The black 8 is the one ball that is dark. If the track we call the 8 looks plainly bright while exactly one other resting ball looks black, the two
+   *  identities got swapped somewhere (a rack that hid the 8, a collision at the break): put them back. Only acts on a clear, unique difference. */
+  checkBlack(events, t) {
+    if (this.shot || this.anyMoving() || (this.stillFrames || 0) < 15) return;
+    const T = this.tracks, e8 = T[8];
+    if (e8.status !== 'active' || e8.missing > 0 || !e8.rest || !e8.app) return;
+    const dk = (tr) => (tr.app ? tr.app.dark + 0.5 * (tr.app.dim || 0) : 0);
+    const cand = T.filter((tr) => tr.id !== 8 && tr.id !== 0 && tr.status === 'active' && tr.missing === 0 && tr.rest && tr.app).sort((a, b) => dk(b) - dk(a));
+    if (!cand.length) return;
+    const best = cand[0], second = cand[1] ? dk(cand[1]) : 0;
+    if (dk(e8) < 0.12 && dk(best) > 0.4 && dk(best) - dk(e8) > 0.3 && dk(best) - second > 0.25) {
+      this.swapTracks(8, best.id); events.push({ type: 'blackFix', t, from: best.id });
+    }
+  }
+
   auditSwap(i, j, ci, cj) { this.swapTracks(i, j); const a = this.tracks[i], b = this.tracks[j]; if (ci && ci.feat) a.app = { ...ci.feat }; if (cj && cj.feat) b.app = { ...cj.feat }; }
 
   /** A ball resting in a pocket mouth is half hidden by the jaws and flickers in and out; its events are not trustworthy. */

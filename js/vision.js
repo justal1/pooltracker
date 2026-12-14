@@ -365,6 +365,38 @@ export class TableVision {
     this.clothReady = true;
   }
 
+  /** How deep (in warped pixels) is the strip of non-cloth along each border of the warped view? A tilted camera sees the cushion face and rail edge
+   *  inside a quad that was drawn on the picture's cloth blob; the warped view shows exactly how far that is off, because the cloth must reach every border.
+   *  For each side, bands of the border are compared with the cloth just inside (12-16% in): depth = where the pixels first match that cloth. */
+  edgeStrips() {
+    const { ww, wh, data } = this, out = {};
+    const px = (x, y) => { const o = (y * ww + x) * 4; return [data[o], data[o + 1], data[o + 2]]; };
+    const sides = {
+      l: { n: wh, depthMax: Math.round(0.12 * ww), at: (a, d) => px(d, a) },
+      r: { n: wh, depthMax: Math.round(0.12 * ww), at: (a, d) => px(ww - 1 - d, a) },
+      t: { n: ww, depthMax: Math.round(0.2 * wh), at: (a, d) => px(a, d) },
+      b: { n: ww, depthMax: Math.round(0.2 * wh), at: (a, d) => px(a, wh - 1 - d) },
+    };
+    for (const k in sides) {
+      const { n, depthMax, at } = sides[k], found = [], bands = 12;
+      for (let bnd = 2; bnd < bands - 2; bnd++) {                // skip the ends of the side (pockets, corners)
+        const a0 = Math.round(bnd * n / bands), a1 = Math.round((bnd + 1) * n / bands);
+        const refc = [[], [], []]; for (let a = a0; a < a1; a += 2) for (let d = Math.round(depthMax * 1.1); d < Math.round(depthMax * 1.5); d += 2) { const c = at(a, d); for (let q = 0; q < 3; q++) refc[q].push(c[q]); }
+        const med = (arr) => Float32Array.from(arr).sort()[arr.length >> 1], rc = [med(refc[0]), med(refc[1]), med(refc[2])];
+        let depth = 0;
+        for (let d = 0; d < depthMax; d++) {
+          let ok = 0, tot = 0;
+          for (let a = a0; a < a1; a += 2) { const c = at(a, d); tot++; const dist = Math.hypot(c[0] - rc[0], c[1] - rc[1], c[2] - rc[2]), sum = rc[0] + rc[1] + rc[2]; if (dist < 0.09 * sum) ok++; }
+          if (ok >= 0.85 * tot) { depth = d; break; } else depth = d + 1;
+        }
+        found.push(depth >= depthMax ? -1 : depth);
+      }
+      const good = found.filter((d) => d >= 0).sort((a, b) => a - b);
+      out[k] = good.length >= 4 ? good[good.length >> 1] : 0;
+    }
+    return out;
+  }
+
   /** Keep the current cloth model as the "empty table" reference. Call it on a frame with no balls (or few), after warp() + updateCloth(). */
   captureEmpty() { if (!this.clothReady) return false; this.emptyRef = Float32Array.from(this.ref); this.emptyN = 0; return true; }
   clearEmpty() { this.emptyRef = null; }

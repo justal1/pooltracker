@@ -1,5 +1,6 @@
 // Glue: frame -> calibration/warp -> detection -> tracker -> rules. Used by the app and by the tests.
 import { TableVision } from './vision.js';
+import { applyH } from './geometry.js';
 import { Tracker } from './tracker.js';
 import { Game } from './rules.js';
 import { TABLES } from './sim.js';
@@ -61,6 +62,7 @@ export class Pipeline {
     this.vision.setQuad(quad);
     this.vision.warp(img);
     this.vision.updateCloth();
+    if (info) this.refineEdges(img);          // only an automatic outline is refined: a quad the user set or loaded is left alone
     this.calibrated = true;
     return info || { quad, confidence: 1 };
   }
@@ -79,6 +81,20 @@ export class Pipeline {
     if (pick === BALLSET.name) return;
     setBallSet(pick);
     for (const d of dets) if (d.feat) { d.scores = classify(d.feat); let mx = 0; for (const v of d.scores) if (v > mx) mx = v; d.best = mx; d.weak = mx < 0.08; }
+  }
+
+  /** Tilted views only: nudge each edge of the table outline until the warped view's border meets the cloth (no cushion face inside it). */
+  refineEdges(img) {
+    const v = this.vision; if (!v.quad) return null;
+    v.par = undefined; v.warp(img); if (!v.buildParallax()) return null;         // overhead views are already accurate to under a pixel
+    const log = [];
+    for (let it = 0; it < 2; it++) {
+      v.warp(img); const e = v.edgeStrips(), big = Math.max(e.l, e.r, e.t, e.b); log.push(e);
+      if (big < 2) break;
+      const { ww, wh } = v, cap = (x) => Math.min(x, 0.1 * ww), L = cap(e.l), R = cap(e.r), T = Math.min(e.t, 0.15 * wh), B = Math.min(e.b, 0.15 * wh);
+      v.setQuad([[L, T], [ww - R, T], [ww - R, wh - B], [L, wh - B]].map(([x, y]) => applyH(v.H, x, y)));
+    }
+    v.warp(img); v.updateCloth(); this.edgeLog = log; return log;
   }
 
   /** Is the picture still of the table, at about the brightness we calibrated at? Returns {ok, comp}: ok=false means hold everything;
@@ -217,6 +233,7 @@ export class Pipeline {
     const events = this.tracker.update(dets, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
     this.model.update(this.tracker, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
     if (this.fitting !== false) this.fitter.observe(this.tracker, t);
+    if (this.started && !this.settle && this.frameNo % 15 === 0) this.tracker.checkBlack(events, t);
     if (this.auditing !== false && !this.settle) for (const e of this.audit.update(this, dets, t)) {
       events.push(e);
       if (e.kind === 'remove') this.addLog(t, `Table check: ball ${e.id === 0 ? '(cue)' : e.id} is not on the table (nothing there), removed`, 'info');
@@ -250,6 +267,7 @@ export class Pipeline {
     for (const e of events) {
       if (e.type === 'hit') { this.stats.hits++; }
       if (e.type === 'pot') { this.stats.pots++; this.addLog(e.t, `Ball ${e.id === 0 ? '(cue)' : e.id} potted, pocket ${e.pocket}`, 'pot'); }
+      if (e.type === 'blackFix') this.addLog(e.t, `Black ball: the one tracked as the 8 was bright and ball ${e.from} is the dark one, so I swapped them`, 'info');
       if (e.type === 'cueBound') this.addLog(e.t, 'Cue ball identified: it is the white ball that was struck first', 'info');
       if (e.type === 'idfix') this.addLog(e.t, `Corrected ball identities: ${e.ids.map((i) => (i === 0 ? 'cue' : i)).join(', ')}`, 'info');
       if (e.type === 'disturbed') {
