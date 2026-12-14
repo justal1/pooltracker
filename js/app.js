@@ -36,7 +36,7 @@ const S = {
 const raw = $('raw'), top = $('top'), rctx = raw.getContext('2d'), tctx = top.getContext('2d');
 const CLIP = new ClipRecorder(raw, top);
 const BUG = new BugCapture();
-const APP_VERSION = 'v8';
+const APP_VERSION = 'v9';
 S.capCtx = S.capCanvas.getContext('2d', { willReadFrequently: true });
 
 // ------------------------------------------------------------------------------------------ setup
