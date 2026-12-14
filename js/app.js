@@ -13,7 +13,9 @@ import { ShotStore, toRecord, toCSV, tricks as shotTricks } from './shotstore.js
 import { ClipRecorder, download, clipName } from './clips.js';
 import { renderShotAnalysis, replayShot } from './shotview.js';
 import { introWanted, playIntro } from './intro.js';
-import { makeUndistortMap, undistort, hwZoomRange, setHwZoom, findUltraWide } from './lens.js';
+import { makeUndistortMap, undistort, hwZoomRange, setHwZoom, findUltraWide, fitLensK } from './lens.js';
+import { straightEdges, makeCurveMap } from './curve.js';
+import { PRESETS } from './presets.js';
 const SHOTS = new ShotStore();
 const PROF = new Profiles();
 
@@ -36,7 +38,7 @@ const S = {
 const raw = $('raw'), top = $('top'), rctx = raw.getContext('2d'), tctx = top.getContext('2d');
 const CLIP = new ClipRecorder(raw, top);
 const BUG = new BugCapture();
-const APP_VERSION = 'v9';
+const APP_VERSION = 'v10';
 S.capCtx = S.capCanvas.getContext('2d', { willReadFrequently: true });
 
 // ------------------------------------------------------------------------------------------ setup
@@ -82,8 +84,7 @@ function setMode(m) {
 function updateMode() {
   const sim = S.mode === 'sim';
   document.querySelectorAll('.simonly').forEach((e) => e.classList.toggle('hide', !sim));
-  document.querySelectorAll('.camonly').forEach((e) => e.classList.toggle('hide', S.mode !== 'camera'));
-  document.querySelectorAll('.vidonly').forEach((e) => e.classList.toggle('hide', S.mode !== 'video'));
+  document.querySelectorAll('.camonly, .vidonly').forEach((e) => e.classList.toggle('hide', !((e.classList.contains('camonly') && S.mode === 'camera') || (e.classList.contains('vidonly') && S.mode === 'video'))));       // a row marked for both shows in either mode
   $('camHint').classList.toggle('hide', sim);
   $('chSync').classList.toggle('hide', !sim);
   $('rawMsg').textContent = sim ? '' : $('rawMsg').textContent;
@@ -164,7 +165,10 @@ function wireLens() {
   document.querySelectorAll('#zoomSeg button').forEach((b) => b.onclick = () => { document.querySelectorAll('#zoomSeg button').forEach((o) => o.classList.toggle('on', o === b)); applyZoom(+b.dataset.z); });
   $('zoomRange').oninput = () => applyZoom(+$('zoomRange').value);
   $('btnWide').onclick = wideMode;
-  $('fishOn').onchange = () => { S.fish.on = $('fishOn').checked; S.firstFrame = true; };
+  $('fishOn').onchange = () => { S.fish.on = $('fishOn').checked; S.fishOff = !S.fish.on; S.firstFrame = true; };
+  wireSetup();
+  if ($('btnCurveReset')) $('btnCurveReset').onclick = () => { if (S.curve) setCurveOn(true); };
+  if ($('curveOn')) $('curveOn').onchange = () => { setCurveOn($('curveOn').checked); if ($('curveOn').checked) { S.fish.on = false; $('fishOn').checked = false; S.fishOff = true; } };
   $('fishK').oninput = () => { S.fish.k = +$('fishK').value; S.firstFrame = true; };
 }
 
@@ -210,6 +214,11 @@ function grabVideo() {
   const z = S.hwActive ? 1 : Math.max(1, S.zoom || 1), sw = v.videoWidth / z, sh = v.videoHeight / z, sx = (v.videoWidth - sw) / 2, sy = (v.videoHeight - sh) / 2;
   if (S.flip) { x.save(); x.translate(w, h); x.rotate(Math.PI); x.drawImage(v, sx, sy, sw, sh, 0, 0, w, h); x.restore(); } else x.drawImage(v, sx, sy, sw, sh, 0, 0, w, h);
   const img = x.getImageData(0, 0, w, h);
+  S.srcImg = null;
+  if (S.curve) {                       // this table's curved cushions (set by the user): straighten them, keep the original for the camera view
+    const key = `${w}x${h}:${JSON.stringify(S.curve)}`; if (S.curveKey !== key) { S.curveMap = makeCurveMap(w, h, scaleEdges(S.curve, w, h)); S.curveKey = key; }
+    S.srcImg = img; return enhance(undistort(img, S.curveMap));
+  }
   if (S.fish && S.fish.on) {            // wide-angle lens: undo the barrel distortion so the cushions are straight again
     const key = `${w}x${h}@${S.fish.k}`; if (S.fishKey !== key) { S.fishMap = makeUndistortMap(w, h, S.fish.k); S.fishKey = key; }
     return enhance(undistort(img, S.fishMap));
@@ -217,10 +226,27 @@ function grabVideo() {
   return enhance(img);
 }
 
+/** S.curve is kept as fractions of the picture so it survives a size change; makeCurveMap wants pixels. */
+function scaleEdges(e, w, h) { const f = (p) => [p[0] * w, p[1] * h]; return { c: e.c.map(f), m: e.m.map(f) }; }
+function setCurveOn(on) {
+  if (!on) { S.curve = null; S.curveKey = null; S.srcImg = null; S.firstFrame = true; return; }
+  const q = S.pipe && S.pipe.vision.quad, w = (S.srcImg || S.img || {}).width, h = (S.srcImg || S.img || {}).height; if (!q || !w) return;
+  const e = straightEdges(q); S.curve = { c: e.c.map((p) => [p[0] / w, p[1] / h]), m: e.m.map((p) => [p[0] / w, p[1] / h]) }; S.curveKey = null; S.firstFrame = true;
+}
+
 // ------------------------------------------------------------------------------------------ calibration
 function autoDetect(fresh) {
   if (!S.img) return;
   if (fresh === true) S.profQuad = null;       // the Auto-detect button always looks again
+  if (S.mode !== 'sim' && !S.fish.on && !S.fishOff && !S.curve) {      // a curved-cushion picture (wide lens): measure the barrel distortion and straighten it, unless the user switched that off
+    const lens = fitLensK(S.img);
+    if (lens.ok) {
+      lens.k = Math.min(0.2, +(lens.k * 0.6).toFixed(2));       // the straightest fit over-corrects (corners stretched, pockets pushed out of view): use a gentler 60%, capped
+      S.fish = { on: true, k: lens.k }; S.fishKey = null; $('fishRow').classList.remove('hide'); $('fishOn').checked = true; $('fishK').value = lens.k;
+      S.img = undistort(S.img, S.fishMap = makeUndistortMap(S.img.width, S.img.height, lens.k)); S.fishKey = `${S.img.width}x${S.img.height}@${lens.k}`;
+      flash(`The cushions looked curved, so the picture was straightened automatically (lens strength ${lens.k.toFixed(2)}). Adjust the slider if they still look bent.`);
+    }
+  }
   if (S.profQuad && S.mode !== 'sim') {        // a saved table profile fixes the camera view: use it, and let the user nudge the corners as usual
     const w = S.img.width, h = S.img.height, cal0 = S.pipe.calibrate(S.img, S.profQuad.map(([x, y]) => [x * w, y * h]));
     if (cal0) { flash(`Using the saved view of “${profiles.active()}”. Press Auto-detect table to look again.`); S.pipe.started = false; return; }
@@ -238,6 +264,7 @@ function autoDetect(fresh) {
     $('rawMsg').textContent = '';
     flash('Could not find the table automatically. Drag the four green corners onto the cushion noses.');
   } else flash(cal.confidence > 0.6 ? 'Table found. Nudge the corners if the edges look off.' : 'Table found, but the shape looks odd; check the corners.');
+  if (S.curve) setCurveOn(true);          // a new table outline: the curved edges start straight again
   S.pipe.started = false;
 }
 let flashT = 0;
@@ -327,7 +354,38 @@ function handle(out) {
   if (out.results.length) renderGame(true);
 }
 
-function tick() { S.fpsN++; }
+function tick() { S.fpsN++; applySetup(); }
+
+// ------------------------------------------------------------------------------------------ camera & detection setup (per table, saved in the profile)
+S.setup = { rest: 0, sway: true, learn: true };
+function applySetup() {
+  const p = S.pipe; if (!p) return;
+  p.lrnSeed = S.setup.learn && S.setup.lrn ? S.setup.lrn : null;
+  if (p.started && !p.lrn && p.lrnSeed && !p.lrnFresh) p.lrn = p.lrnSeed;
+  p.restManual = S.setup.rest > 0 ? S.setup.rest : 0; p.noSway = !S.setup.sway; p.noLearn = !S.setup.learn;
+  if (p.lrn && p.lrnFresh) S.setup.lrn = { R: p.lrn.R.map((v) => +v.toFixed(1)), Y: p.lrn.Y.map((v) => +v.toFixed(1)), K: p.lrn.K.map((v) => +v.toFixed(1)) };
+  const now = performance.now(); if (now < (S.setupNoteT || 0)) return; S.setupNoteT = now + 700;
+  const n = $('setupNote'), rv = $('restVal'); if (!n) return;
+  rv.textContent = S.setup.rest > 0 ? `×${S.setup.rest.toFixed(1)}` : p.restAuto ? `auto ×${p.restAuto}` : 'auto (not measured yet)';
+  const bits = [];
+  if (p.restAuto) bits.push(`camera jitter measured: rest threshold ×${p.restAuto}${p.swayMag ? `, sway removed ${(p.swayMag * 1000).toFixed(1)} mm` : ''}`);
+  if (p.lrn && p.lrnFresh) bits.push(`colours learned from the rack (${p.lrn.R[2]} red, ${p.lrn.Y[2]} yellow)`);
+  else if (p.lrn) bits.push('colours: using the ones saved with this table (they update when the rack is read)');
+  else if (S.setup.learn && p.started) bits.push('colours: using the fixed rules (the rack was not seen clearly enough to learn)');
+  n.textContent = bits.join(' · ');
+}
+function setupToUi() {
+  $('selRest').value = S.setup.rest > 0 ? 'manual' : 'auto'; $('rngRest').disabled = !(S.setup.rest > 0); if (S.setup.rest > 0) $('rngRest').value = S.setup.rest;
+  $('chkSway').checked = !!S.setup.sway; $('selLearn').value = S.setup.learn ? 'auto' : 'off';
+}
+function wireSetup() {
+  const rest = () => { if ($('selRest').value === 'manual') { $('rngRest').disabled = false; S.setup.rest = +$('rngRest').value; } else { $('rngRest').disabled = true; S.setup.rest = 0; } S.setupNoteT = 0; };
+  $('selRest').onchange = rest; $('rngRest').oninput = rest;
+  $('chkSway').onchange = () => { S.setup.sway = $('chkSway').checked; };
+  $('selLearn').onchange = () => { S.setup.learn = $('selLearn').value === 'auto'; if (!S.setup.learn && S.pipe) S.pipe.lrn = null; };
+  $('btnRelearn').onclick = () => { const ok = S.pipe && S.pipe.relearn(); flash(ok ? 'Colours learned again from the rack.' : 'Needs the racked balls: set the rack, press Start / re-rack, wait a few seconds, then try again.'); S.setupNoteT = 0; };
+  setupToUi();
+}
 
 function loop(now) {
   requestAnimationFrame(loop);
@@ -352,15 +410,25 @@ function draw() {
   drawTop();
 }
 
+/** Drag handles on the curved view: the four corners, then the middle of each curved edge (top, right, bottom, left), in picture pixels. */
+function curveHandles() {
+  const q = S.pipe.vision.quad, w = (S.srcImg || S.img).width, h = (S.srcImg || S.img).height; if (!S.curve) return q.map((p) => p.slice());
+  const E = scaleEdges(S.curve, w, h), ends = [[0, 1], [1, 2], [3, 2], [0, 3]];
+  return [...E.c, ...ends.map(([a, b], i) => [(E.c[a][0] + 2 * E.m[i][0] + E.c[b][0]) / 4, (E.c[a][1] + 2 * E.m[i][1] + E.c[b][1]) / 4])];
+}
 function drawRaw() {
   if (!S.img) return;
   const img = S.img;
   if (raw.width !== img.width || raw.height !== img.height) { raw.width = img.width; raw.height = img.height; }
-  rctx.putImageData(img, 0, 0);
+  rctx.putImageData(S.srcImg || img, 0, 0);
   const q = S.pipe.vision.quad; if (!q) return;
   const k = img.width / 960;
   rctx.lineWidth = 2 * k; rctx.strokeStyle = '#4ed699'; rctx.beginPath();
-  q.forEach((p, i) => (i ? rctx.lineTo(p[0], p[1]) : rctx.moveTo(p[0], p[1]))); rctx.closePath(); rctx.stroke();
+  const E = S.curve && scaleEdges(S.curve, img.width, img.height);
+  if (E) { rctx.moveTo(...E.c[0]); const ord = [[0, 1, 0], [1, 2, 1], [2, 3, 2], [3, 0, 3]]; for (const [a, b, ei] of ord) rctx.quadraticCurveTo(E.m[ei][0], E.m[ei][1], E.c[b][0], E.c[b][1]); }
+  else q.forEach((p, i) => (i ? rctx.lineTo(p[0], p[1]) : rctx.moveTo(p[0], p[1])));
+  rctx.closePath(); rctx.stroke();
+  if (E) curveHandles().forEach((h, i) => { if (i < 4) return; rctx.beginPath(); rctx.rect(h[0] - 7 * k, h[1] - 7 * k, 14 * k, 14 * k); rctx.fillStyle = i === S.drag ? '#fff' : 'rgba(255,211,107,.9)'; rctx.fill(); rctx.strokeStyle = '#04140c'; rctx.stroke(); });
   q.forEach((p, i) => { rctx.beginPath(); rctx.arc(p[0], p[1], 8 * k, 0, 7); rctx.fillStyle = i === S.drag ? '#fff' : 'rgba(78,214,153,.85)'; rctx.fill(); rctx.strokeStyle = '#04140c'; rctx.stroke(); });
   const pr = S.pred;
   if (pr && S.pipe.aimInfo) {
@@ -572,6 +640,13 @@ function drawTop() {
   // same geometry as the camera render: corner cups sit just outside the corner, side cups are set back into the rail so they only bite ~4 cm in
   for (const [x, y, rad] of [[-0.015, -0.015, 0.072], [L + 0.015, -0.015, 0.072], [-0.015, W + 0.015, 0.072], [L + 0.015, W + 0.015, 0.072], [L / 2, -0.03, 0.07], [L / 2, W + 0.03, 0.07]]) { const [px, py] = toTop(x, y); c.beginPath(); c.arc(px, py, rad * s, 0, 7); c.fill(); }
   c.strokeStyle = 'rgba(255,255,255,.18)'; c.lineWidth = 2; c.strokeRect(MARGIN, MARGIN, TW, th);
+  if ($('ovCush') && $('ovCush').checked) {      // the cushions: a shaded band (the cushion's own width, outside the cloth) and a bold line where it meets the cloth
+    const cw = Math.max(0.02, Math.min(0.09, (pipe.vision && pipe.vision.cushion) || 0.05)) * s;
+    c.save(); c.beginPath(); c.rect(0, 0, top.width, top.height); c.rect(MARGIN, MARGIN, TW, th);
+    c.clip('evenodd'); c.fillStyle = 'rgba(255,211,107,.20)'; c.fillRect(MARGIN - cw, MARGIN - cw, TW + 2 * cw, th + 2 * cw); c.restore();
+    c.strokeStyle = 'rgba(255,211,107,.85)'; c.lineWidth = 3; c.lineJoin = 'round'; c.strokeRect(MARGIN, MARGIN, TW, th);
+    c.strokeStyle = 'rgba(255,211,107,.35)'; c.lineWidth = 1.5; c.strokeRect(MARGIN - cw, MARGIN - cw, TW + 2 * cw, th + 2 * cw);
+  }
   if (S.view === 'twin') { c.fillStyle = 'rgba(255,255,255,.18)'; for (const fx of [0.25, 0.75]) { c.beginPath(); c.arc(MARGIN + fx * TW, MARGIN + th / 2, 3, 0, 7); c.fill(); } }
 
   // clip table area for overlays
@@ -963,6 +1038,9 @@ function calApply(name) {
   if (S.pipe) { S.pipe.priorApp = S.priorApp; S.pipe.tracker.priorApp = S.priorApp; }
   if (p.set) { const sel = $('selSet'); if (sel && sel.value !== p.set) { sel.value = p.set; sel.onchange && sel.onchange(); } }
   S.profQuad = p.quad || null; if (p.quad) S.flip = !!p.flip;
+  S.setup = { rest: 0, sway: true, learn: true, ...(p.setup || {}) }; setupToUi();
+  if (p.quad) { if (p.fish > 0) { S.fish = { on: true, k: p.fish }; S.fishOff = false; $('fishRow').classList.remove('hide'); $('fishOn').checked = true; $('fishK').value = p.fish; } else { S.fish = { on: false, k: S.fish ? S.fish.k : 0.3 }; S.fishOff = true; $('fishOn').checked = false; } S.fishKey = null; S.firstFrame = true; }
+  S.curve = p.curve || null; S.curveKey = null; if ($('curveOn')) $('curveOn').checked = !!S.curve;
   if (S.profQuad && S.img && S.pipe) { const w = S.img.width, h = S.img.height; S.pipe.calibrate(S.img, S.profQuad.map(([x, y]) => [x * w, y * h])); S.pipe.started = false; }
   profiles.setActive(name); $('calName').value = name; calKv(); return true;
 }
@@ -970,7 +1048,7 @@ function calSaveProfile() {
   const name = ($('calName').value || '').trim() || 'My table';
   // the camera view too (the four cushion corners as fractions of the picture) and the ball set, so a fixed camera over one table needs no set-up next time
   const q = S.pipe && S.pipe.vision.quad, w = S.img && S.img.width, h = S.img && S.img.height;
-  const view = q && w ? { quad: q.map(([x, y]) => [+(x / w).toFixed(4), +(y / h).toFixed(4)]), flip: !!S.flip } : {};
+  const view = q && w ? { quad: q.map(([x, y]) => [+(x / w).toFixed(4), +(y / h).toFixed(4)]), flip: !!S.flip, setup: { ...S.setup }, fish: S.fish && S.fish.on ? +S.fish.k : 0, curve: S.curve ? { c: S.curve.c.map((p) => p.map((v) => +v.toFixed(4))), m: S.curve.m.map((p) => p.map((v) => +v.toFixed(4))) } : null } : {};
   profiles.save(name, { table: S.table, set: S.setMode || 'auto', physics: { a: +REAL_PHYSICS.a.toFixed(4), b: REAL_PHYSICS.b, E: +REAL_PHYSICS.E.toFixed(3) }, balls: S.priorApp || {}, ...view });
   profiles.setActive(name); $('calName').value = name; calKv(); flash(`Saved “${name}”`);
 }
@@ -990,6 +1068,16 @@ function calAutoRefine() {
 function wireCal() {
   $('calSave').onclick = calSaveProfile;
   $('calLoad').onclick = () => { const n = $('calList').value; if (n && calApply(n)) flash(`Loaded “${n}”`); };
+  $('calCopy').onclick = async () => {
+    const name = ($('calName').value || '').trim() || profiles.active(), p = name && profiles.get(name); if (!p) { flash('Save the table first (Save table), then copy it.'); return; }
+    const { created, updated, ...rest } = p, text = JSON.stringify(rest);
+    try { await navigator.clipboard.writeText(text); flash(`Copied “${name}”. Paste it into a message, or into Paste on another browser.`); } catch (e) { window.prompt('Copy this text (Ctrl/Cmd+C):', text); }
+  };
+  $('calPaste').onclick = () => {
+    const text = window.prompt('Paste the copied table settings here:'); if (!text) return;
+    try { const o = JSON.parse(text); if (!o || typeof o !== 'object' || !o.table) throw new Error('not a table'); const name = String(o.name || $('calName').value || 'Pasted table').slice(0, 40); delete o.name; profiles.save(name, o); calApply(name); flash(`Added “${name}”.`); }
+    catch (e) { flash('That did not look like copied table settings.'); }
+  };
   $('calDel').onclick = () => { const n = $('calList').value; if (n) { profiles.remove(n); if (profiles.active() === n) profiles.setActive(''); calKv(); } };
   $('calSize').onclick = () => {
     if (!S.pipe.started) { $('calSizeMsg').textContent = 'Press Start first, with the balls racked.'; return; }
@@ -1014,6 +1102,7 @@ function wireCal() {
   };
   { const qp = new URLSearchParams(location.search).get('calprofile');          // dev/test hook: ?calprofile=9ft,0.12,0.7
     if (qp) { const [t, a, E] = qp.split(','); profiles.save('Test table', { table: t, physics: { a: +a, b: 0.04, E: +E }, balls: {} }); profiles.setActive('Test table'); } }
+  for (const [n, v] of Object.entries(PRESETS)) if (!profiles.get(n)) profiles.save(n, v);       // built-in tables: added once, never over a table the user saved
   const act = profiles.active(); if (act && profiles.get(act)) calApply(act); else calKv();
 }
 
@@ -1092,10 +1181,17 @@ function wire() {
   raw.addEventListener('pointerdown', (e) => {
     const q = S.pipe.vision.quad; if (!q) return;
     const [x, y] = rawPt(e); let best = -1, bd = 36 * raw.width / 960;
-    q.forEach((p, i) => { const d = Math.hypot(p[0] - x, p[1] - y); if (d < bd) { bd = d; best = i; } });
+    curveHandles().forEach((p, i) => { const d = Math.hypot(p[0] - x, p[1] - y); if (d < bd) { bd = d; best = i; } });
     if (best >= 0) { S.drag = best; raw.setPointerCapture(e.pointerId); }
   });
-  raw.addEventListener('pointermove', (e) => { if (S.drag < 0) return; const q = S.pipe.vision.quad.map((p) => p.slice()); q[S.drag] = rawPt(e); S.pipe.vision.setQuad(q); });
+  raw.addEventListener('pointermove', (e) => {
+    if (S.drag < 0) return; const pt = rawPt(e), w = raw.width, h = raw.height;
+    if (S.drag >= 4) {              // an edge midpoint: the curve passes through the handle, so the control point is twice as far out as the handle is from the chord
+      const i = S.drag - 4, [a, b] = [[0, 1], [1, 2], [3, 2], [0, 3]][i], c = S.curve.c; S.curve.m[i] = [2 * pt[0] / w - (c[a][0] + c[b][0]) / 2, 2 * pt[1] / h - (c[a][1] + c[b][1]) / 2]; return;
+    }
+    const q = S.pipe.vision.quad.map((p) => p.slice()); q[S.drag] = pt; S.pipe.vision.setQuad(q);
+    if (S.curve) { const old = S.curve.c[S.drag], nw = [pt[0] / w, pt[1] / h]; S.curve.c[S.drag] = nw; S.curve.m = S.curve.m.map((m, i) => { const [a, b] = [[0, 1], [1, 2], [3, 2], [0, 3]][i]; return a === S.drag || b === S.drag ? [m[0] + (nw[0] - old[0]) / 2, m[1] + (nw[1] - old[1]) / 2] : m; }); }
+  });
   const endDrag = () => { if (S.drag < 0) return; S.drag = -1; if (S.img) { S.pipe.calibrate(S.img, S.pipe.vision.quad); if (S.mode === 'sim') S.pipe.start(S.img, S.simT); } };
   raw.addEventListener('pointerup', endDrag); raw.addEventListener('pointercancel', endDrag);
 

@@ -70,6 +70,7 @@
           <label><input type="checkbox" id="ovVel"> Velocity</label>
           <label><input type="checkbox" id="ovFc" checked> Predicted paths</label>
           <label><input type="checkbox" id="ovDets"> Detections</label>
+          <label title="Draw the cushions: the bold line is where the cushion meets the cloth (the playing edge), the shaded band is the cushion itself"><input type="checkbox" id="ovCush" checked> Cushions</label>
           <label class="simonly"><input type="checkbox" id="ovTruth"> Show truth</label>
         </div>
         <div class="controls" style="margin-top:8px">
@@ -101,6 +102,22 @@
           <label title="If the file was filmed in slow motion and plays back slowed down, say by how much, so ball speeds and shot times come out right">Filmed slow-mo <select id="selVidSlo"><option value="1">no</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></label>
         </div>
         <div class="controls camonly vidonly hide" style="margin-top:10px"><label title="Helps when white balls sit on pale cloth: darkens the cloth so the balls stand out">Contrast <select id="selEnh"><option value="off">Off</option><option value="auto">Auto</option><option value="strong">Strong</option></select></label></div>
+        <div class="controls camonly vidonly hide" id="curveBox" style="margin-top:10px">
+          <label class="chk" id="curveRow" title="Wide lenses bend the cushions. Tick this, then drag the yellow squares on the camera view until the green outline follows the curved cushions. The corners (green dots) can be dragged as usual."><input type="checkbox" id="curveOn"> Curved cushions</label>
+          <button class="btn" id="btnCurveReset" title="Make the edges straight again">Reset curves</button>
+          <span class="hint" style="margin:0">Tick, then drag the yellow squares on the camera view.</span>
+        </div>
+        <div class="controls camonly vidonly hide" id="setupBox" style="margin-top:10px;flex-wrap:wrap;gap:8px 14px">
+          <span class="lbl" title="Settings for this camera and table. They are saved with the table (Save table).">Camera &amp; detection</span>
+          <label title="How much a still ball may seem to shake before the app calls it moving. Auto measures your camera on the racked balls; raise it if still balls keep being tracked as moving, lower it if slow rolls are missed.">Steadiness
+            <select id="selRest"><option value="auto">Auto</option><option value="manual">Manual</option></select>
+            <input type="range" id="rngRest" min="1" max="6" step="0.1" value="1.5" disabled> <span class="chip" id="restVal">auto</span></label>
+          <label class="chk" title="A camera hanging from a lamp sways, which moves every ball a little at once. This removes that shared shift. Only used when the camera is measured to be unsteady."><input type="checkbox" id="chkSway" checked> Remove camera sway</label>
+          <label title="Auto learns this table's red, yellow and black from the racked balls, so a different light or camera does not need settings. Off uses fixed colour rules."> Colours
+            <select id="selLearn"><option value="auto">Learn from rack</option><option value="off">Fixed rules</option></select></label>
+          <button class="btn" id="btnRelearn" title="Learn the colours again from the balls as they were racked at the last Start">Re-learn colours</button>
+          <span class="hint" id="setupNote" style="margin:0;flex-basis:100%"></span>
+        </div>
         <p class="hint camonly vidonly hide" id="camHint">Mount the phone or camera directly above the table, looking straight down, so all four cushions are in view. Good even lighting helps. Press <b>Auto-detect table</b>, nudge the green corner handles onto the cushion noses if needed, set the balls out, then <b>Start / re-rack</b>.</p>
         <video id="vid" playsinline muted autoplay style="position:absolute;width:2px;height:2px;opacity:0;pointer-events:none"></video>
       </div>
@@ -155,7 +172,7 @@
         <div class="row" style="margin:8px 0">
           <label class="hint">Table name <input id="calName" placeholder="e.g. Pub 7ft" style="width:140px"></label>
           <select id="calList" title="Saved tables"></select>
-          <button class="btn sm" id="calLoad">Load</button><button class="btn sm" id="calDel">Delete</button>
+          <button class="btn sm" id="calLoad">Load</button><button class="btn sm" id="calDel">Delete</button><button class="btn sm" id="calCopy" title="Copy this table's settings (outline, curves, colours, steadiness) as text, to keep or share">Copy</button><button class="btn sm" id="calPaste" title="Paste table settings copied from another browser or person">Paste</button>
         </div>
         <div class="calstep"><b>1 · Check the size</b>
           <div class="hint">Rack the balls and press Start, then check. Touching balls are exactly 114 mm apart, so they can tell if the table size is wrong.</div>
@@ -262,6 +279,6 @@
 </section></div>
 <footer>Pool Tracker · open source · <a href="test.html">self-test</a></footer>
 <button id="bugFab" title="Flag a problem: saves the last 25 s for replay" aria-label="Flag a problem">&#9873;</button>
-<script type="module" src="js/app.js?v=9"></script>
+<script type="module" src="js/app.js?v=10"></script>
 </body>
 </html>

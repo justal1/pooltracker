@@ -27,7 +27,7 @@ export function completeRack(dets, vision, r) {
       if (!best || m > best.m || (m === best.m && err < best.err)) best = { m, err, a, ax, ay };
     }
   }
-  if (!best || best.m < 7 || (best.m < 0.85 * crowded.length && best.m < 12)) return { dets, added: 0, fit: null, why: 'matched ' + (best ? best.m : 0) + ' of ' + crowded.length + ' err ' + (best ? best.err.toFixed(3) : '') };
+  if (!best || best.m < 7 || (best.m < 0.85 * crowded.length && best.m < 10)) return { dets, added: 0, fit: null, why: 'matched ' + (best ? best.m : 0) + ' of ' + crowded.length + ' err ' + (best ? best.err.toFixed(3) : '') };
   // refine the lattice position with the matched balls
   let sx = 0, sy = 0, n = 0; const ref = rackSites(best.ax, best.ay, best.a, r);
   for (const site of ref) { let bd = null, be = 0.55 * r; for (const d of crowded) { const e = Math.hypot(d.x - site[0], d.y - site[1]); if (e < be) { be = e; bd = d; } } if (bd) { sx += bd.x - site[0]; sy += bd.y - site[1]; n++; } }

@@ -136,13 +136,13 @@ export class Pipeline {
     if (this.ballSetMode === 'auto') this.pickBallSet(dets);
     const rk = completeRack(dets, this.vision, BALL_R); dets = rk.dets; this.rackFit = rk.fit; this.rackWhy = rk.why;
     let cueDet = null;
-    if (BALLSET.name === 'uk' && rk.fit && rk.fit.matched >= 12 && dets.length >= 14) {       // a racked table: the cue ball is the one ball that is not part of the cluster
+    if (BALLSET.name === 'uk' && rk.fit && rk.fit.matched >= 10 && dets.length >= 14) {       // a racked table: the cue ball is the one ball that is not part of the cluster
       const lone = dets.filter((d) => !d.weak && dets.filter((o) => o !== d && Math.hypot(o.x - d.x, o.y - d.y) < 3.4 * this.tracker.r).length < 2);
       if (lone.length === 1 && lone[0].feat && lone[0].feat.white >= 0.35) cueDet = lone[0];
     }
     if (BALLSET.name === 'uk') ukRelabel(dets, cueDet);
-    const ids = this.tracker.init(dets, t, rk.fit && rk.fit.matched >= 12 ? rk.centre : -1); this.startCount = ids.length; this.tracker.markCueAmbiguity(BALLSET.name === 'uk' && !cueDet);       // known from the rack (the lone ball): nothing to guess this.model.reset(); this.audit.reset();
-    this.game.reset(); this.rackAcc = {}; this.rackLocked = false; this.protos = null; this.grpRun = {};
+    const ids = this.tracker.init(dets, t, rk.fit && rk.fit.matched >= 10 ? rk.centre : -1); this.startCount = ids.length; this.tracker.markCueAmbiguity(BALLSET.name === 'uk' && !cueDet);       // known from the rack (the lone ball): nothing to guess this.model.reset(); this.audit.reset();
+    this.game.reset(); this.rackAcc = {}; this.rackLocked = false; this.protos = null; this.lrn = this.noLearn ? null : (this.lrnSeed || null); this.lrnFresh = false; this.rackSeen = 0; this.jit = null; this.restAuto = 0; this.grpRun = {};
     this.results = []; this.log = [];
     this.practice = { shots: 0, pots: 0, streak: 0, best: 0, scratches: 0, cleared: null };
     if (this.drill) { this.drill.attempts = 0; this.drill.made = 0; this.drill.zoneHits = 0; this.drill.last = null; }
@@ -152,43 +152,112 @@ export class Pipeline {
     return { dets, ids };
   }
 
+  /** How much does a resting ball seem to move from frame to frame in THIS camera (noise, compression, a swaying mount)? Measured on the still rack
+   *  before the first shot, from the raw detections; the rest threshold is then set just above it. */
+  measureJitter() {
+    const T = this.tracker; if (T.shot || T.bigMoving) return;
+    const acc = this.jit || (this.jit = { prev: {}, steps: [] });
+    for (let i = 0; i <= 15; i++) { const tr = T.tracks[i], d = tr.det; if (tr.status !== 'active' || tr.missing > 0 || !d || d.weak || d.synthetic) { delete acc.prev[i]; continue; } const pv = acc.prev[i]; if (pv && pv[2] === d) continue; if (pv) acc.steps.push(Math.hypot(d.x - pv[0], d.y - pv[1])); acc.prev[i] = [d.x, d.y, d]; }
+    if (acc.steps.length >= 400) {
+      const a = acc.steps.sort((x, y) => x - y), p80 = a[Math.floor(a.length * 0.8)];
+      this.restAuto = Math.max(1, Math.min(6, +(1.3 * p80 / 0.0022).toFixed(2)));
+      this.addLog(0, `Camera steadiness measured: balls seem to shift ${(p80 * 1000).toFixed(1)} mm per frame when still; rest threshold x${this.restAuto}.`);
+    }
+  }
+
+  /** A camera hung from a lamp sways, so every resting ball seems to move together by a pixel or two each frame, and nothing ever counts as "still".
+   *  The balls known to be resting give the shared shift: take the median of how far each sits from its rest spot (only when most of them agree,
+   *  so a real shot never counts), and subtract it from every detection before tracking. */
+  stabilise(dets) {
+    const T = this.tracker, s = this.vision.s, pairs = [];
+    for (const d of dets) {
+      if (d.hand || d.big || d.weak) continue;
+      let best = null, bd = 0.03;
+      for (const tr of T.tracks) { if (tr.status !== 'active' || tr.missing > 0 || tr.restX === undefined) continue; const dist = Math.hypot(d.x - tr.restX, d.y - tr.restY); if (dist < bd) { bd = dist; best = tr; } }
+      if (best) pairs.push([d.x - best.restX, d.y - best.restY]);
+    }
+    this.swayMag = 0; if (pairs.length < 8) return;
+    const med = (k) => { const a = pairs.map((q) => q[k]).sort((x, y) => x - y); return a[a.length >> 1]; }, mx = med(0), my = med(1);
+    if (pairs.filter((q) => Math.hypot(q[0] - mx, q[1] - my) < 0.003).length < 0.8 * pairs.length) return;      // the balls disagree: something really moved
+    this.swayMag = Math.hypot(mx, my); if (this.swayMag < 0.0004 || this.swayMag > 0.008) return;
+    for (const d of dets) { d.x -= mx; d.y -= my; if (d.px !== undefined) { d.px -= mx * s; d.py -= my * s; } }
+  }
+
+  /** Learn the colours again from the last rack read (the balls as they stood before the break). False when there was no usable rack. */
+  relearn() {
+    const T = this.tracker, ids = [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15].filter((i) => this.rackAcc[i] && this.rackAcc[i].n >= 3 && this.rackAcc[i].c);
+    if (ids.length < 14 || !this.rackFit || !this.rackAcc[8]) return false;
+    const was = this.noLearn; this.noLearn = false; this.learnColours(this.rackSplit(ids), ids); this.noLearn = was; return !!this.lrn;
+  }
+
+  /** Which 7 of the 14 object balls are red, from the accumulated colour scores: top 7 by score, then the two back corners of the triangle must differ. */
+  rackSplit(ids) {
+    const T = this.tracker;
+    const m = {}; for (const i of ids) m[i] = (this.rackAcc[i].r - this.rackAcc[i].y) / this.rackAcc[i].n;
+    const order = [...ids].sort((a, b) => m[b] - m[a]), red = new Set(order.slice(0, 7));
+    // back corners (sites 10 and 14 of the triangle) must be one red, one yellow
+    const f = this.rackFit, sites = rackSites(f.apex[0], f.apex[1], f.angleDeg * Math.PI / 180, T.r), corner = [10, 14].map((k) => ids.reduce((b, i) => (Math.hypot(T.tracks[i].restX - sites[k][0], T.tracks[i].restY - sites[k][1]) < Math.hypot(T.tracks[b].restX - sites[k][0], T.tracks[b].restY - sites[k][1]) ? i : b), ids[0]));
+    if (corner[0] !== corner[1] && red.has(corner[0]) === red.has(corner[1])) {
+      // flip the less certain corner and the least certain ball of the other colour, so the split stays 7 / 7
+      const weak = Math.abs(m[corner[0]]) < Math.abs(m[corner[1]]) ? corner[0] : corner[1], was = red.has(weak);
+      const other = ids.filter((i) => red.has(i) !== was && !corner.includes(i)).sort((a, b) => Math.abs(m[a]) - Math.abs(m[b]))[0];
+      if (other !== undefined) { if (was) { red.delete(weak); red.add(other); } else { red.add(weak); red.delete(other); } }
+    }
+    return red;
+  }
+
   /** UK rack: read every ball's colour over all the calm frames before the break, then decide red/yellow for the 14 balls together:
    *  exactly 7 of each, and the two back corners of the triangle differ. A washed-out frame can't fool it, because one ball's score is an average. */
   rackRead(events, t) {
     const T = this.tracker;
     if (events.some((e) => e.type === 'shotStart') || T.shot) {
-      this.rackLocked = true;
       const ids = [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15].filter((i) => this.rackAcc[i] && this.rackAcc[i].n >= 3 && T.tracks[i].status === 'active');
-      if (ids.length !== 14) return;
-      const m = {}; for (const i of ids) m[i] = (this.rackAcc[i].r - this.rackAcc[i].y) / this.rackAcc[i].n;
-      const order = [...ids].sort((a, b) => m[b] - m[a]), red = new Set(order.slice(0, 7));
-      // back corners (sites 10 and 14 of the triangle) must be one red, one yellow
-      const f = this.rackFit, sites = rackSites(f.apex[0], f.apex[1], f.angleDeg * Math.PI / 180, T.r), corner = [10, 14].map((k) => ids.reduce((b, i) => (Math.hypot(T.tracks[i].restX - sites[k][0], T.tracks[i].restY - sites[k][1]) < Math.hypot(T.tracks[b].restX - sites[k][0], T.tracks[b].restY - sites[k][1]) ? i : b), ids[0]));
-      if (corner[0] !== corner[1] && red.has(corner[0]) === red.has(corner[1])) {
-        // flip the less certain corner and the least certain ball of the other colour, so the split stays 7 / 7
-        const weak = Math.abs(m[corner[0]]) < Math.abs(m[corner[1]]) ? corner[0] : corner[1], was = red.has(weak);
-        const other = ids.filter((i) => red.has(i) !== was && !corner.includes(i)).sort((a, b) => Math.abs(m[a]) - Math.abs(m[b]))[0];
-        if (other !== undefined) { if (was) { red.delete(weak); red.add(other); } else { red.add(weak); red.delete(other); } }
-      }
+      if (ids.length < 7 && !events.some((e) => e.type === 'shotStart' && this.rackSeen > 20)) { this.rackSeen = (this.rackSeen || 0) + 1; return; }       // a "shot" in the first few frames after Start is the player settling, not the break: keep reading
+      this.rackLocked = true;
+      this.lrnWhy = 'ids' + ids.length; if (ids.length !== 14) return;
+      const red = this.rackSplit(ids);
       const proto = (list) => { const m = new Float32Array(7); let n = 0; for (const i of list) { const a = this.rackAcc[i]; if (!a || !a.nv) continue; for (let k = 0; k < 7; k++) m[k] += a.v[k] / a.nv; n++; } if (n) for (let k = 0; k < 7; k++) m[k] /= n; return m; };
       const k8 = this.rackAcc[8], vk = new Float32Array(7); if (k8 && k8.n) for (let k = 0; k < 7; k++) vk[k] = k8.v[k] / k8.n;
       const R = proto([...red]), Y = proto(ids.filter((i) => !red.has(i)));
       if (k8 && k8.n >= 3) this.protos = { r: R, y: Y, k: vk, sd: Float32Array.from([0.25, 0.25, 0.2, 0.2, 0.2, 0.2, 0.15]) };
+      this.learnColours(red, ids);
       const wrongRed = ids.filter((i) => i > 8 && red.has(i)), wrongYel = ids.filter((i) => i < 8 && !red.has(i));
       for (let k = 0; k < Math.min(wrongRed.length, wrongYel.length); k++) T.swapTracks(wrongRed[k], wrongYel[k]);
       if (wrongRed.length) { events.push({ type: 'rackFix', t, swaps: wrongRed.length }); this.addLog(t, `Rack colours settled: ${wrongRed.length} ball${wrongRed.length > 1 ? 's' : ''} relabelled from the whole pre-break view`); }
       return;
     }
-    if (T.anyMoving()) return;
+    const dbg = this.rkc || (this.rkc = { calls: 0, moving: 0, ok: 0 }); dbg.calls++;
+    if (T.anyMoving()) { dbg.moving++; return; }
+    dbg.ok++;
     for (let i = 1; i <= 15; i++) {
       if (i === 8) continue; const tr = T.tracks[i];
       if (tr.status !== 'active' || tr.missing > 0 || !tr.det || !tr.det.feat) continue;
       const sc = classify(tr.det.feat, 'uk'), a = this.rackAcc[i] || (this.rackAcc[i] = { r: 0, y: 0, n: 0 });
       a.r += sc[1]; a.y += sc[9]; a.n++;
+      if (tr.det.rgb) { a.c = a.c || [0, 0, 0, 0]; a.c[0] += tr.det.rgb[0]; a.c[1] += tr.det.rgb[1]; a.c[2] += tr.det.rgb[2]; a.c[3]++; }
     }
     const c8 = T.tracks[8];
-    if (c8.status === 'active' && c8.missing === 0 && c8.det && c8.det.feat) { const a = this.rackAcc[8] || (this.rackAcc[8] = { n: 0, v: new Float32Array(7) }); a.n++; const v = featVec(c8.det.feat); for (let k = 0; k < 7; k++) a.v[k] += v[k]; }
+    if (c8.status === 'active' && c8.missing === 0 && c8.det && c8.det.feat) { const a = this.rackAcc[8] || (this.rackAcc[8] = { n: 0, v: new Float32Array(7) }); a.n++; if (c8.det.rgb) { const q = c8.det.rgb.mean || c8.det.rgb; a.c = a.c || [0, 0, 0, 0]; a.c[0] += q[0]; a.c[1] += q[1]; a.c[2] += q[2]; a.c[3]++; } const v = featVec(c8.det.feat); for (let k = 0; k < 7; k++) a.v[k] += v[k]; }
     for (let i = 1; i <= 15; i++) { const a = this.rackAcc[i]; const tr = T.tracks[i]; if (i === 8 || !a || tr.status !== 'active' || tr.missing > 0 || !tr.det || !tr.det.feat) continue; a.v = a.v || new Float32Array(7); const v = featVec(tr.det.feat); for (let k = 0; k < 7; k++) a.v[k] += v[k]; a.nv = (a.nv || 0) + 1; }
+    // learn this video's colours as soon as the still rack has been read for long enough: do not wait for the break, which may be late or missed
+    if (!this.lrnFresh && this.frameNo % 15 === 0) {
+      const ids = [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15].filter((i) => this.rackAcc[i] && this.rackAcc[i].n >= 15 && T.tracks[i].status === 'active');
+      if (ids.length === 14 && this.rackAcc[8] && this.rackAcc[8].n >= 15) this.learnColours(this.rackSplit(ids), ids);
+    }
+  }
+
+  /** Learn this video's own red / yellow / black colours from the settled rack (7 reds, 7 yellows, the 8 in the middle), so a different light, camera or
+   *  exposure moves the prototypes instead of breaking fixed thresholds. Colour is compared as two opponent axes (R-B and (R+B)/2-G), which barely
+   *  change with brightness. Needs 5 balls of each group with usable samples, and the three groups well apart, or the fixed rules stay in charge. */
+  learnColours(red, ids) {
+    if (this.noLearn) { this.lrn = null; return; }
+    const mean = (list) => { let a = 0, b = 0, n = 0; for (const i of list) { const q = this.rackAcc[i] && this.rackAcc[i].c; if (!q || q[3] < 3) continue; const R = q[0] / q[3], G = q[1] / q[3], B = q[2] / q[3]; a += R - B; b += (R + B) / 2 - G; n++; } return n >= 5 ? [a / n, b / n, n] : null; };
+    const R = mean([...red]), Y = mean(ids.filter((i) => !red.has(i))), q8 = this.rackAcc[8] && this.rackAcc[8].c;
+    this.lrn = null; this.lrnWhy = 'R' + (R ? R.map(Math.round) : 'x') + ' Y' + (Y ? Y.map(Math.round) : 'x') + ' k8' + (q8 ? q8[3] : 'x');
+    if (!R || !Y || !q8 || q8[3] < 3) return;
+    const K = [q8[0] / q8[3] - q8[2] / q8[3], (q8[0] + q8[2]) / q8[3] / 2 - q8[1] / q8[3], 1], d = (u, v) => Math.hypot(u[0] - v[0], u[1] - v[1]);
+    if (d(R, Y) < 25 || d(R, K) < 25 || d(Y, K) < 25) return;                       // groups not clearly apart in this light: keep the fixed rules
+    this.lrn = { R, Y, K }; this.lrnFresh = true; this.addLog(0, `Learned this video's ball colours from the rack (${R[2]} red, ${Y[2]} yellow).`);
   }
 
   /** After the break the red/yellow/black numbers can end up on the wrong balls (they scatter faster than the frame rate can follow).
@@ -198,6 +267,16 @@ export class Pipeline {
     if (this.noRegroup) return;
     const T = this.tracker;
     if (T.shot || T.bigMoving) { this.grpRun = {}; return; }
+    // the cue ball wearing a yellow's number: the cue is plain white with no cream tint (a blown-out yellow still has some), and a ball that looks
+    // like that, resting, while the cue track is lost or is itself on a tinted ball, IS the cue ball
+    const cueLike = (tr) => tr.status === 'active' && tr.missing === 0 && tr.rest && tr.det && tr.det.feat && !tr.det.weak && tr.det.feat.cream < 0.25 && tr.det.feat.white > 0.8 && Math.abs(tr.det.feat.warm) < 0.08 && tr.det.feat.tint < 0.25;
+    if (!this.noCueFix) {
+      const cr = this.cueRun || (this.cueRun = {}), c0 = T.tracks[0];
+      const c0bad = c0.status === 'active' && (c0.missing > 8 || (c0.missing === 0 && c0.rest && c0.det && c0.det.feat && !c0.det.weak && !cueLike(c0)));
+      for (let i = 1; i <= 15; i++) { if (i === 8) continue; cr[i] = c0bad && cueLike(T.tracks[i]) ? (cr[i] || 0) + 1 : 0; }
+      const i = Object.keys(cr).map(Number).find((k) => cr[k] >= 8);
+      if (i !== undefined && this.frameNo - (this.lastCueSwap || -999) > 90) { this.lastCueSwap = this.frameNo; T.swapTracks(0, i); this.cueRun = {}; events.push({ type: 'regroup', t, a: 0, b: i, cue: true }); this.addLog(t, `The white ball had been numbered ${i}: it is the cue ball.`); return; }
+    }
     const group = (i) => (i === 8 ? 'k' : i < 8 ? 'r' : 'y'), want = {}, run = this.grpRun || (this.grpRun = {});
     for (let i = 1; i <= 15; i++) {
       const tr = T.tracks[i];
@@ -306,14 +385,14 @@ export class Pipeline {
     let dets = v.detect();
     if (this.dropRate) dets = dets.filter(() => Math.random() >= this.dropRate);     // stress test: pretend the camera misses some balls each frame
     this.tracker.bigMoving = !!v.bigMoving;
-    if (BALLSET.name === 'uk') for (const d of dets) { const p = v.tableToImg(d.x, d.y); d.raw = d.hand || d.big ? null : rawGroup(img, p[0], p[1]); }
+    if (BALLSET.name === 'uk') for (const d of dets) { const p = v.tableToImg(d.x, d.y); if (d.hand || d.big) { d.raw = null; continue; } d.rgb = rawRGB(img, p[0], p[1]); d.raw = rawGroup(img, p[0], p[1], this.lrn, d.rgb); }
     if (BALLSET.name === 'uk' && this.started && !this.tracker.shot && !this.tracker.anyMoving() && !v.bigMoving) {
       // the black's big highlight often makes the detector doubt it ("weak"), though it is a solid, well-covered round blob: accept it
       for (const d of dets) if (!d.hand && !d.big && (d.raw === 'K' || isSlateFeat(d.feat)) && (!d.weak || ((d.cov || 0) >= 0.9 && (d.votes || 0) >= 100))) { d.weak = false; d.scores = new Float32Array(16); d.scores[8] = 0.9; d.best = 0.9; d.slate = true; }
     }
     if (v.bigMoving) dets = dets.filter((d) => !d.big && !d.hand);       // a person or a bag walking over the table is not a set of balls
     this.lastDets = dets;
-    this.tracker.restScale = v.par ? 2.4 : 1;        // tilted view: stopped balls wobble by millimetres, not tenths of one
+    this.tracker.restScale = this.restManual > 0 ? this.restManual : this.restAuto || (v.par ? 2.4 : 1);       // manual setting, else measured from this camera's own jitter, else the tilted/overhead default
     // stay quiet until the picture has actually stopped changing: while the exposure settles, ball centres slide by centimetres and would look like shots
     if (this.compSeen) { this.qwait = 90; this.compSeen = false; }
     else if (this.qwait > 0) {
@@ -323,6 +402,7 @@ export class Pipeline {
       this.qwait = this._qh.length >= 10 && drift < 0.004 && Math.abs((this.sceneRatio || 1) - 1) < 0.03 ? 0 : this.qwait - 1;
     } else this._qh = null;
     this.tracker.quiet = !!(this.settle || this.qwait > 0);
+    if (this.started && !this.noSway && this.restAuto >= 1.3) this.stabilise(dets);      // a camera that hangs and sways: take out the shift every ball shares
     // the cue ball has just vanished from where it was resting (struck: at speed it is a smear, not a circle): offer the tracker the smear as the cue ball in flight
     let trackDets = dets;
     const cue0 = this.tracker.tracks[0];
@@ -331,6 +411,7 @@ export class Pipeline {
       if (sk.length) { this.streakLog = (this.streakLog || 0) + 1; trackDets = dets.concat(sk.slice(0, 1)); (this.streakEvents ||= []).push([t, sk[0].len / v.s]); }
     }
     const events = this.tracker.update(trackDets, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
+    if (this.started && !this.restAuto && !this.restManual) this.measureJitter();
     this.model.update(this.tracker, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
     if (this.fitting !== false) this.fitter.observe(this.tracker, t);
     if (room && room.valid && this.started && room.events.includes('arrive')) this.tracker.playerArrived(events, t);     // someone stepped up to the table: whatever was rolling has stopped
@@ -399,7 +480,7 @@ export class Pipeline {
       const inRack = dets.filter((d) => d.x > 0.62 * this.L && Math.abs(d.y - this.W / 2) < 0.22).length;
       if (inRack >= 14) {
         const rk2 = completeRack(dets, this.vision, BALL_R);
-        const ids = this.tracker.init(rk2.dets, t, rk2.fit && rk2.fit.matched >= 12 ? rk2.centre : -1); this.startCount = ids.length; this.model.reset(); this.audit.reset(); this.game.reset(); this.pendingRack = false; this.gameNo++; this.restartIdx = this.results.length;
+        const ids = this.tracker.init(rk2.dets, t, rk2.fit && rk2.fit.matched >= 10 ? rk2.centre : -1); this.startCount = ids.length; this.model.reset(); this.audit.reset(); this.game.reset(); this.pendingRack = false; this.gameNo++; this.restartIdx = this.results.length;
         this.stats.shots = 0;
         this.addLog(t, `New rack detected (${ids.length} balls); new game`, 'info');
         out.restarted = true;
@@ -415,13 +496,24 @@ export class Pipeline {
 /** Colour group of a ball from the raw camera pixels under its centre (before any contrast enhancement or warping blurs a highlight into it).
  *  K black (a slate: green well above red, blue above red), R red (violet-pink: red and blue both above green), Y yellow (red well above blue),
  *  P pale (bright, no tint: a pale yellow or the cue ball), null if unsure. */
-export function rawGroup(img, px, py) {
-  const w = img.width, h = img.height, cx = Math.round(px), cy = Math.round(py), rad = Math.max(3, Math.round(w / 275));      // about 0.6 of a ball radius at this picture size
+export function rawRGB(img, px, py) {
+  // mean colour of the middle of the ball
+  const w = img.width, h = img.height, cx = Math.round(px), cy = Math.round(py), rad = Math.max(3, Math.round(w / 275));
   if (cx - rad < 0 || cy - rad < 0 || cx + rad >= w || cy + rad >= h) return null;
-  let R = 0, G = 0, B = 0, n = 0;
-  for (let dy = -rad; dy <= rad; dy++) for (let dx = -rad; dx <= rad; dx++) { if (dx * dx + dy * dy > rad * rad) continue; const o = ((cy + dy) * w + cx + dx) * 4; R += img.data[o]; G += img.data[o + 1]; B += img.data[o + 2]; n++; }
-  R /= n; G /= n; B /= n;
-  if (G - R > 35 && B > R + 40) return 'K';
+  const R = [], G = [], B = [];
+  for (let dy = -rad; dy <= rad; dy++) for (let dx = -rad; dx <= rad; dx++) { if (dx * dx + dy * dy > rad * rad) continue; const o = ((cy + dy) * w + cx + dx) * 4; R.push(img.data[o]); G.push(img.data[o + 1]); B.push(img.data[o + 2]); }
+  const med = (a) => { const m = a.reduce((t, v) => t + v, 0) / a.length; a.sort((x, y) => x - y); return [a[a.length >> 1], m]; };
+  const r = med(R), g = med(G), b = med(B), out = [r[1], g[1], b[1]]; out.mean = out;       // the MEAN: a median was tried for the spotted cue ball but the white 8 on the black ball then wins it and it reads pale
+  return out;
+}
+export function rawGroup(img, px, py, lrn, rgb) {
+  rgb = rgb || rawRGB(img, px, py); if (!rgb) return null;
+  const [R, G, B] = rgb, [mR, mG, mB] = rgb.mean || rgb;
+  if (lrn) {                       // nearest learned colour, but only when clearly nearer than the runner-up and not a bright pale ball
+    const o = [R - B, (R + B) / 2 - G], om = [mR - mB, (mR + mB) / 2 - mG], ds = ['K', 'R', 'Y'].map((g) => { const v = g === 'K' ? om : o; return [g, Math.hypot(v[0] - lrn[g][0], v[1] - lrn[g][1])]; }).sort((a, b) => a[1] - b[1]);
+    if (!(R > 200 && G > 200 && B > 185) && ds[0][1] < 0.6 * ds[1][1]) return ds[0][0];
+  }
+  if (mG - mR > 35 && mB > mR + 40) return 'K';
   if ((R + B) / 2 - G >= 12) return 'R';
   if (R - B > 30) return 'Y';
   if (R > 200 && G > 200 && B > 185) return 'P';
