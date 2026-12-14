@@ -202,7 +202,7 @@ export class Pipeline {
     for (let i = 1; i <= 15; i++) {
       const tr = T.tracks[i];
       if (tr.status !== 'active' || tr.missing > 0 || !tr.rest || !tr.det || !tr.det.feat || tr.det.weak) { run[i] = 0; continue; }
-      const sc = classify(tr.det.feat, 'uk'), g = sc[8] > 0.6 ? 'k' : sc[1] > 0.6 ? 'r' : sc[9] > 0.45 ? 'y' : null;
+      const rg = tr.det.raw, sc = classify(tr.det.feat, 'uk'), g = rg ? (rg === 'K' ? 'k' : rg === 'R' ? 'r' : 'y') : (sc[8] > 0.6 ? 'k' : sc[1] > 0.6 ? 'r' : sc[9] > 0.45 ? 'y' : null);
       if (g && g !== group(i)) { run[i] = (run[i] || 0) + 1; want[i] = g; } else run[i] = 0;
     }
     // a ball whose number belongs to the wrong group, with nobody visible to swap with: swap with a lost track of the right group
@@ -306,9 +306,10 @@ export class Pipeline {
     let dets = v.detect();
     if (this.dropRate) dets = dets.filter(() => Math.random() >= this.dropRate);     // stress test: pretend the camera misses some balls each frame
     this.tracker.bigMoving = !!v.bigMoving;
+    if (BALLSET.name === 'uk') for (const d of dets) { const p = v.tableToImg(d.x, d.y); d.raw = d.hand || d.big ? null : rawGroup(img, p[0], p[1]); }
     if (BALLSET.name === 'uk' && this.started && !this.tracker.shot && !this.tracker.anyMoving() && !v.bigMoving) {
       // the black's big highlight often makes the detector doubt it ("weak"), though it is a solid, well-covered round blob: accept it
-      for (const d of dets) if (!d.hand && !d.big && isSlateFeat(d.feat) && (!d.weak || ((d.cov || 0) >= 0.9 && (d.votes || 0) >= 100))) { d.weak = false; d.scores = new Float32Array(16); d.scores[8] = 0.9; d.best = 0.9; d.slate = true; }
+      for (const d of dets) if (!d.hand && !d.big && (d.raw === 'K' || isSlateFeat(d.feat)) && (!d.weak || ((d.cov || 0) >= 0.9 && (d.votes || 0) >= 100))) { d.weak = false; d.scores = new Float32Array(16); d.scores[8] = 0.9; d.best = 0.9; d.slate = true; }
     }
     if (v.bigMoving) dets = dets.filter((d) => !d.big && !d.hand);       // a person or a bag walking over the table is not a set of balls
     this.lastDets = dets;
@@ -411,6 +412,22 @@ export class Pipeline {
 
 /** UK set: the cue ball and the yellows are all "white" under strong light. There is exactly one cue ball, so among the whitish balls the
  *  coolest (least cream) one is the cue and the rest are yellows. */
+/** Colour group of a ball from the raw camera pixels under its centre (before any contrast enhancement or warping blurs a highlight into it).
+ *  K black (a slate: green well above red, blue above red), R red (violet-pink: red and blue both above green), Y yellow (red well above blue),
+ *  P pale (bright, no tint: a pale yellow or the cue ball), null if unsure. */
+export function rawGroup(img, px, py) {
+  const w = img.width, h = img.height, cx = Math.round(px), cy = Math.round(py), rad = Math.max(3, Math.round(w / 275));      // about 0.6 of a ball radius at this picture size
+  if (cx - rad < 0 || cy - rad < 0 || cx + rad >= w || cy + rad >= h) return null;
+  let R = 0, G = 0, B = 0, n = 0;
+  for (let dy = -rad; dy <= rad; dy++) for (let dx = -rad; dx <= rad; dx++) { if (dx * dx + dy * dy > rad * rad) continue; const o = ((cy + dy) * w + cx + dx) * 4; R += img.data[o]; G += img.data[o + 1]; B += img.data[o + 2]; n++; }
+  R /= n; G /= n; B /= n;
+  if (G - R > 35 && B > R + 40) return 'K';
+  if ((R + B) / 2 - G >= 12) return 'R';
+  if (R - B > 30) return 'Y';
+  if (R > 200 && G > 200 && B > 185) return 'P';
+  return null;
+}
+
 /** The black ball as it looks here: dark slate in nearly the cloth's own hue, no cream, not blown out. */
 function isSlateFeat(f) {
   return !!f && f.lr !== undefined && classify(f, 'uk')[8] > 0.6;
