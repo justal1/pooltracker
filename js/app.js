@@ -14,7 +14,7 @@ import { ClipRecorder, download, clipName } from './clips.js';
 import { renderShotAnalysis, replayShot } from './shotview.js';
 import { introWanted, playIntro } from './intro.js';
 import { makeUndistortMap, undistort, hwZoomRange, setHwZoom, findUltraWide, fitLensK } from './lens.js';
-import { straightEdges, makeCurveMap } from './curve.js';
+import { straightEdges, makeCurveMap, coons, quadUV } from './curve.js';
 import { PRESETS } from './presets.js';
 const SHOTS = new ShotStore();
 const PROF = new Profiles();
@@ -237,6 +237,7 @@ function setCurveOn(on) {
 // ------------------------------------------------------------------------------------------ calibration
 function autoDetect(fresh) {
   if (!S.img) return;
+  if (S.pipe) S.pipe.vision.quadIsOuter = !!S.setup.outer;
   if (fresh === true) S.profQuad = null;       // the Auto-detect button always looks again
   if (S.mode !== 'sim' && !S.fish.on && !S.fishOff && !S.curve) {      // a curved-cushion picture (wide lens): measure the barrel distortion and straighten it, unless the user switched that off
     const lens = fitLensK(S.img);
@@ -357,9 +358,10 @@ function handle(out) {
 function tick() { S.fpsN++; applySetup(); }
 
 // ------------------------------------------------------------------------------------------ camera & detection setup (per table, saved in the profile)
-S.setup = { rest: 0, sway: true, learn: true };
+S.setup = { rest: 0, sway: true, learn: true, outer: false };
 function applySetup() {
   const p = S.pipe; if (!p) return;
+  p.vision.quadIsOuter = !!S.setup.outer;
   p.lrnSeed = S.setup.learn && S.setup.lrn ? S.setup.lrn : null;
   if (p.started && !p.lrn && p.lrnSeed && !p.lrnFresh) p.lrn = p.lrnSeed;
   p.restManual = S.setup.rest > 0 ? S.setup.rest : 0; p.noSway = !S.setup.sway; p.noLearn = !S.setup.learn;
@@ -376,12 +378,16 @@ function applySetup() {
 }
 function setupToUi() {
   $('selRest').value = S.setup.rest > 0 ? 'manual' : 'auto'; $('rngRest').disabled = !(S.setup.rest > 0); if (S.setup.rest > 0) $('rngRest').value = S.setup.rest;
-  $('chkSway').checked = !!S.setup.sway; $('selLearn').value = S.setup.learn ? 'auto' : 'off';
+  $('chkOuter').checked = !!S.setup.outer; $('chkSway').checked = !!S.setup.sway; $('selLearn').value = S.setup.learn ? 'auto' : 'off';
 }
 function wireSetup() {
   const rest = () => { if ($('selRest').value === 'manual') { $('rngRest').disabled = false; S.setup.rest = +$('rngRest').value; } else { $('rngRest').disabled = true; S.setup.rest = 0; } S.setupNoteT = 0; };
   $('selRest').onchange = rest; $('rngRest').oninput = rest;
   $('chkSway').onchange = () => { S.setup.sway = $('chkSway').checked; };
+  $('chkOuter').onchange = () => {                       // the playing edge moves, so the table is re-measured and tracking must be started again
+    S.setup.outer = $('chkOuter').checked; if (!S.pipe) return; S.pipe.vision.quadIsOuter = S.setup.outer;
+    if (S.img && S.pipe.vision.quad) { S.pipe.calibrate(S.img, S.pipe.vision.quad); S.pipe.started = false; flash(S.setup.outer ? 'The outline now counts as the outside of the cushions. Press Start / re-rack again.' : 'The outline now counts as the playing edge. Press Start / re-rack again.'); }
+  };
   $('selLearn').onchange = () => { S.setup.learn = $('selLearn').value === 'auto'; if (!S.setup.learn && S.pipe) S.pipe.lrn = null; };
   $('btnRelearn').onclick = () => { const ok = S.pipe && S.pipe.relearn(); flash(ok ? 'Colours learned again from the rack.' : 'Needs the racked balls: set the rack, press Start / re-rack, wait a few seconds, then try again.'); S.setupNoteT = 0; };
   setupToUi();
@@ -429,6 +435,13 @@ function drawRaw() {
   else q.forEach((p, i) => (i ? rctx.lineTo(p[0], p[1]) : rctx.moveTo(p[0], p[1])));
   rctx.closePath(); rctx.stroke();
   if (E) curveHandles().forEach((h, i) => { if (i < 4) return; rctx.beginPath(); rctx.rect(h[0] - 7 * k, h[1] - 7 * k, 14 * k, 14 * k); rctx.fillStyle = i === S.drag ? '#fff' : 'rgba(255,211,107,.9)'; rctx.fill(); rctx.strokeStyle = '#04140c'; rctx.stroke(); });
+  const pq = S.pipe.vision.playQuad;
+  if (pq && $('ovCush') && $('ovCush').checked) {      // the playing edge (where the cushion meets the cloth), inside the outline when the outline includes the cushion
+    const pt = (a, b, u) => [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u], map = (x) => { if (!E) return x; const uv = quadUV(E.c, x[0], x[1]); return uv ? coons(E, uv[0], uv[1]) : x; };
+    rctx.beginPath(); rctx.strokeStyle = 'rgba(255,211,107,.95)'; rctx.lineWidth = 2.5 * k; rctx.setLineDash([]);
+    let first = true; for (let e = 0; e < 4; e++) for (let n = 0; n <= 24; n++) { const x = map(pt(pq[e], pq[(e + 1) % 4], n / 24)); first ? rctx.moveTo(x[0], x[1]) : rctx.lineTo(x[0], x[1]); first = false; }
+    rctx.closePath(); rctx.stroke();
+  }
   q.forEach((p, i) => { rctx.beginPath(); rctx.arc(p[0], p[1], 8 * k, 0, 7); rctx.fillStyle = i === S.drag ? '#fff' : 'rgba(78,214,153,.85)'; rctx.fill(); rctx.strokeStyle = '#04140c'; rctx.stroke(); });
   const pr = S.pred;
   if (pr && S.pipe.aimInfo) {
@@ -1038,7 +1051,7 @@ function calApply(name) {
   if (S.pipe) { S.pipe.priorApp = S.priorApp; S.pipe.tracker.priorApp = S.priorApp; }
   if (p.set) { const sel = $('selSet'); if (sel && sel.value !== p.set) { sel.value = p.set; sel.onchange && sel.onchange(); } }
   S.profQuad = p.quad || null; if (p.quad) S.flip = !!p.flip;
-  S.setup = { rest: 0, sway: true, learn: true, ...(p.setup || {}) }; setupToUi();
+  S.setup = { rest: 0, sway: true, learn: true, outer: false, ...(p.setup || {}) }; setupToUi(); if (S.pipe) S.pipe.vision.quadIsOuter = !!S.setup.outer;
   if (p.quad) { if (p.fish > 0) { S.fish = { on: true, k: p.fish }; S.fishOff = false; $('fishRow').classList.remove('hide'); $('fishOn').checked = true; $('fishK').value = p.fish; } else { S.fish = { on: false, k: S.fish ? S.fish.k : 0.3 }; S.fishOff = true; $('fishOn').checked = false; } S.fishKey = null; S.firstFrame = true; }
   S.curve = p.curve || null; S.curveKey = null; if ($('curveOn')) $('curveOn').checked = !!S.curve;
   if (S.profQuad && S.img && S.pipe) { const w = S.img.width, h = S.img.height; S.pipe.calibrate(S.img, S.profQuad.map(([x, y]) => [x * w, y * h])); S.pipe.started = false; }
@@ -1168,6 +1181,12 @@ function wire() {
   $('fileVid').onchange = (e) => loadVideo(e.target.files[0]);
   $('btnVidPlay').onclick = () => { S.stepAll = false; $('chkVidAll').checked = false; if (S.video.paused) S.video.play(); else S.video.pause(); };
   $('selVidSpeed').onchange = () => { S.video.playbackRate = +$('selVidSpeed').value || 1; };
+  // seek bar: drag to move through the video; the tracker is told the picture jumped so it re-reads the table instead of seeing a "shot"
+  const fmt = (x) => `${Math.floor(x / 60)}:${String(Math.floor(x % 60)).padStart(2, '0')}`; let seeking = false;
+  const seek = $('vidSeek');
+  seek.addEventListener('pointerdown', () => { seeking = true; }); seek.addEventListener('pointerup', () => { seeking = false; }); seek.addEventListener('change', () => { seeking = false; });
+  seek.oninput = () => { const d = S.video.duration; if (!d || !isFinite(d)) return; S.video.currentTime = (+seek.value / 1000) * d; $('vidTime').textContent = `${fmt(S.video.currentTime)} / ${fmt(d)}`; if (S.pipe && S.pipe.started) { S.pipe.settle = Math.max(S.pipe.settle || 0, 36); S.pipe.sceneRef = null; } };
+  setInterval(() => { const d = S.video.duration; if (S.mode !== 'video' || !d || !isFinite(d)) return; if (!seeking) seek.value = Math.round(1000 * S.video.currentTime / d); $('vidTime').textContent = `${fmt(S.video.currentTime)} / ${fmt(d)}`; }, 250);
   $('btnVidStep').onclick = () => { S.stepAll = false; $('chkVidAll').checked = false; S.video.pause(); S.video.currentTime = Math.min(S.video.duration || 1e9, S.video.currentTime + (S.vfDt || 1 / 30)); };
   $('chkVidAll').onchange = () => { S.stepAll = $('chkVidAll').checked; if (S.stepAll) { S.video.pause(); S.video.currentTime += S.vfDt || 1 / 30; } };
   for (const i of [0, 1]) $('nm' + i).oninput = () => { S.pipe.game.players[i].name = $('nm' + i).value; renderGame(); };

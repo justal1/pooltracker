@@ -58,12 +58,12 @@ export class Pipeline {
     if (!quad) {
       info = this.vision.autoDetect(img);
       if (!info) return null;
-      quad = info.quad;
+      quad = this.vision.quadIsOuter && info.outer ? info.outer : info.quad;
     }
     this.vision.setQuad(quad);
     this.vision.warp(img);
     this.vision.updateCloth();
-    if (info) this.refineEdges(img);          // only an automatic outline is refined: a quad the user set or loaded is left alone
+    if (info && !this.vision.quadIsOuter) this.refineEdges(img);          // only an automatic outline is refined: a quad the user set or loaded is left alone
     this.calibrated = true;
     return info || { quad, confidence: 1 };
   }

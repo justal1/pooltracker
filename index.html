@@ -97,6 +97,7 @@
           <input type="file" id="fileVid" accept="video/*">
           <button class="btn" id="btnVidPlay">Play / pause</button>
           <label title="Play slower. The app still reads every frame the file has, so a slower speed is only for watching">Speed <select id="selVidSpeed"><option value="1">1×</option><option value="0.5">½×</option><option value="0.25">¼×</option><option value="0.1">⅒×</option></select></label>
+          <input type="range" id="vidSeek" min="0" max="1000" step="1" value="0" style="flex:1 1 220px;min-width:180px" title="Drag to move through the video"> <span class="chip" id="vidTime">0:00 / 0:00</span>
           <button class="btn" id="btnVidStep" title="Pause and move one frame forward">Step ▸</button>
           <label title="Read every frame of the file one by one, as fast as the device manages (not in real time): the most precise way to follow fast shots"><input type="checkbox" id="chkVidAll"> Every frame</label>
           <label title="If the file was filmed in slow motion and plays back slowed down, say by how much, so ball speeds and shot times come out right">Filmed slow-mo <select id="selVidSlo"><option value="1">no</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></label>
@@ -112,6 +113,7 @@
           <label title="How much a still ball may seem to shake before the app calls it moving. Auto measures your camera on the racked balls; raise it if still balls keep being tracked as moving, lower it if slow rolls are missed.">Steadiness
             <select id="selRest"><option value="auto">Auto</option><option value="manual">Manual</option></select>
             <input type="range" id="rngRest" min="1" max="6" step="0.1" value="1.5" disabled> <span class="chip" id="restVal">auto</span></label>
+          <label class="chk" title="Tick if the outline you drew (or the green box) goes round the OUTSIDE of the cushions. The app then takes the playing edge to be one cushion width (the Cushion setting) inside it."><input type="checkbox" id="chkOuter"> My outline includes the cushions</label>
           <label class="chk" title="A camera hanging from a lamp sways, which moves every ball a little at once. This removes that shared shift. Only used when the camera is measured to be unsteady."><input type="checkbox" id="chkSway" checked> Remove camera sway</label>
           <label title="Auto learns this table's red, yellow and black from the racked balls, so a different light or camera does not need settings. Off uses fixed colour rules."> Colours
             <select id="selLearn"><option value="auto">Learn from rack</option><option value="off">Fixed rules</option></select></label>

@@ -26,7 +26,7 @@ export function coons(edges, u, v) {
 }
 
 /** Inverse bilinear: (u,v) of image point p inside the straight quad (TL,TR,BR,BL). */
-function quadUV(quad, px, py) {
+export function quadUV(quad, px, py) {
   const [a, b, c, d] = quad, e = [b[0] - a[0], b[1] - a[1]], f = [d[0] - a[0], d[1] - a[1]], g = [a[0] - b[0] + c[0] - d[0], a[1] - b[1] + c[1] - d[1]], h = [px - a[0], py - a[1]];
   const k2 = g[0] * f[1] - g[1] * f[0], k1 = e[0] * f[1] - e[1] * f[0] + h[0] * g[1] - h[1] * g[0], k0 = h[0] * e[1] - h[1] * e[0];
   let v;

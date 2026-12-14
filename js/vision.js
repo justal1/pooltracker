@@ -64,9 +64,16 @@ export class TableVision {
   /** quad: 4 image points (TL,TR,BR,BL) of the playing surface (cushion nose to cushion nose). */
   setQuad(quad) {
     this.quad = quad.map((p) => [p[0], p[1]]);
+    // quadIsOuter: the outline marks the OUTSIDE of the cushions (cushion plus cloth); the playing edge is one cushion width inside it, through the perspective
+    let q = this.quad;
+    if (this.quadIsOuter) {
+      const c = this.cushion, Lo = this.L + 2 * c, Wo = this.W + 2 * c, Ho = solveHomography([[0, 0], [Lo, 0], [Lo, Wo], [0, Wo]], this.quad);
+      q = [[c, c], [Lo - c, c], [Lo - c, Wo - c], [c, Wo - c]].map(([x, y]) => applyH(Ho, x, y));
+    }
+    this.playQuad = q;
     const dst = [[0, 0], [this.ww, 0], [this.ww, this.wh], [0, this.wh]];
-    this.H = solveHomography(dst, this.quad);       // warp -> image
-    this.Hinv = solveHomography(this.quad, dst);    // image -> warp
+    this.H = solveHomography(dst, q);       // warp -> image
+    this.Hinv = solveHomography(q, dst);    // image -> warp
     this.clothReady = false; this.par = undefined; this.emptyRef = null;
   }
 
@@ -131,7 +138,7 @@ export class TableVision {
     }
   }
   buildParallax() {
-    const q = this.quad, w = this.imgW; if (!q || !w) return null;
+    const q = this.playQuad || this.quad, w = this.imgW; if (!q || !w) return null;
     const len = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
     const tilt = Math.max(Math.abs(len(q[0], q[1]) / len(q[3], q[2]) - 1), Math.abs(len(q[1], q[2]) / len(q[0], q[3]) - 1));
     if (tilt < 0.06) return null;                                         // close enough to overhead
