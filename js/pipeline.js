@@ -11,6 +11,7 @@ import { classify } from './vision.js';
 import { TableModel } from './model.js';
 import { PhysicsFitter } from './calib.js';
 import { TableAudit } from './audit.js';
+import { RoomWatch } from './room.js';
 import { BALL_R } from './ballset.js';
 
 export class Pipeline {
@@ -38,7 +39,7 @@ export class Pipeline {
     this.vision = new TableVision(L, W, this.opts.vision || {});
     this.tracker = new Tracker(L, W, this.opts.tracker || {}); this.tracker.priorApp = this.priorApp || null;
     this.model = new TableModel(L, W);
-    this.fitter = new PhysicsFitter(L, W, this.tracker.r); this.audit = new TableAudit();
+    this.fitter = new PhysicsFitter(L, W, this.tracker.r); this.audit = new TableAudit(); this.room = new RoomWatch(); this.roomEvents = [];
     this.calibrated = false; this.started = false;
   }
 
@@ -128,6 +129,7 @@ export class Pipeline {
   }
 
   start(img, t) {
+    this.room.reset(); this.roomEvents = [];
     this.vision.warp(img);
     this.vision.updateCloth();
     let dets = this.vision.detect();
@@ -207,6 +209,9 @@ export class Pipeline {
     this.frameNo++;
     const v = this.vision;
     v.warp(img);
+    const room = v.quad ? this.room.update(img, v.quad, t) : null;      // the room around the table: where is the player?
+    this.playerInfo = room;
+    for (const e of room ? room.events : []) (this.roomEvents ||= []).push([t, e]);
     // the player covers the lens, or the phone's auto-exposure lurches: nothing we would read off this picture is the table
     const sc = this.started ? this.sceneCheck(v) : { ok: true, comp: false };
     if (!sc.ok) {
@@ -235,6 +240,7 @@ export class Pipeline {
     const events = this.tracker.update(dets, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
     this.model.update(this.tracker, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
     if (this.fitting !== false) this.fitter.observe(this.tracker, t);
+    if (room && room.valid && this.started && room.events.includes('arrive')) this.tracker.playerArrived(events, t);     // someone stepped up to the table: whatever was rolling has stopped
     if (this.started && !this.settle && this.frameNo % 15 === 0) this.tracker.checkBlack(events, t);
     if (this.auditing !== false && !this.settle && !v.bigMoving) for (const e of this.audit.update(this, dets, t)) {
       events.push(e);

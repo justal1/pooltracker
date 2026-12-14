@@ -508,6 +508,14 @@ export class Tracker {
     if (this.shot.stillT >= this.endHold) this.finishShot(events, t);
   }
 
+  /** The room camera saw the player step up to the table from further away. Nobody walks up to a table with balls still rolling, so whatever the
+   *  picture seems to show moving is over: close the last shot and call every ball still. */
+  playerArrived(events, t) {
+    if (this.shot) this.finishShot(events, t);
+    for (const tr of this.tracks) if (tr.status === 'active' && !tr.rest) { tr.rest = true; tr.restX = tr.x; tr.restY = tr.y; tr.svx = tr.svy = 0; tr.rv = [0, 0]; tr.rvPrev = [0, 0]; tr.restN = 0; }
+    this.cueRun = 0; this.cueFast = 0; this.stillFrames = 0;
+  }
+
   finishShot(events, t) {
     {
       const rec = buildShotRecord(this.shot.events, this.shot.isBreak);
