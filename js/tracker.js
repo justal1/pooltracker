@@ -13,7 +13,7 @@ function featDist(a, b) {
 }
 const learn = (tr, f) => {                    // each ball remembers how it actually looks, so tracking works with any ball set and lighting
   if (!tr.app) { tr.app = { ...f }; return; }
-  const k = 0.12, a = tr.app; if (f.cream !== undefined) a.cream = a.cream === undefined ? f.cream : a.cream + 0.06 * (f.cream - a.cream); a.white += k * (f.white - a.white); a.dark += k * (f.dark - a.dark); a.chroma += k * (f.chroma - a.chroma);
+  const k = 0.12, a = tr.app; if (f.cream !== undefined) a.cream = a.cream === undefined ? f.cream : a.cream + 0.06 * (f.cream - a.cream); if (f.chue !== undefined) a.chue = a.chue === undefined ? f.chue : a.chue + k * (f.chue - a.chue); a.white += k * (f.white - a.white); a.dark += k * (f.dark - a.dark); a.chroma += k * (f.chroma - a.chroma);
   let dh = f.hue - a.hue; if (dh > 180) dh -= 360; if (dh < -180) dh += 360; if (Math.min(a.chroma, f.chroma) > 0.15) a.hue = (a.hue + k * dh + 360) % 360;
 };
 /** Appearance match 0..1 for this track against this detection: the better of "looks like the textbook ball" and "looks like itself a moment ago". */
@@ -419,16 +419,17 @@ export class Tracker {
   /** The black 8 is the one ball that is dark. If the track we call the 8 looks plainly bright while exactly one other resting ball looks black, the two
    *  identities got swapped somewhere (a rack that hid the 8, a collision at the break): put them back. Only acts on a clear, unique difference. */
   checkBlack(events, t) {
-    if (this.shot || this.anyMoving() || (this.stillFrames || 0) < 15) return;
+    if (this.shot || this.anyMoving() || (this.stillFrames || 0) < 15 || BALLSET.name !== 'uk') { this.blkRun = 0; return; }
     const T = this.tracks, e8 = T[8];
-    if (e8.status !== 'active' || e8.missing > 0 || !e8.rest || !e8.app) return;
-    const dk = (tr) => (tr.app ? tr.app.dark + 0.5 * (tr.app.dim || 0) : 0);
-    const cand = T.filter((tr) => tr.id !== 8 && tr.id !== 0 && tr.status === 'active' && tr.missing === 0 && tr.rest && tr.app).sort((a, b) => dk(b) - dk(a));
-    if (!cand.length) return;
-    const best = cand[0], second = cand[1] ? dk(cand[1]) : 0;
-    if (dk(e8) < 0.12 && dk(best) > 0.4 && dk(best) - dk(e8) > 0.3 && dk(best) - second > 0.25) {
-      this.swapTracks(8, best.id); events.push({ type: 'blackFix', t, from: best.id });
-    }
+    if (e8.status !== 'active' || e8.missing > 0 || !e8.rest || !e8.app) { this.blkRun = 0; return; }
+    const bk = (tr) => (tr.app ? classify(tr.app, 'uk')[8] : 0);
+    const cand = T.filter((tr) => tr.id !== 8 && tr.id !== 0 && tr.status === 'active' && tr.missing === 0 && tr.rest && tr.app).sort((a, b) => bk(b) - bk(a));
+    if (!cand.length) { this.blkRun = 0; return; }
+    const best = cand[0], second = cand[1] ? bk(cand[1]) : 0;
+    if (bk(e8) < 0.2 && bk(best) > 0.6 && bk(best) - second > 0.4) {
+      this.blkRun = (this.blkRun || 0) + 1;
+      if (this.blkRun >= 2) { this.blkRun = 0; this.swapTracks(8, best.id); events.push({ type: 'blackFix', t, from: best.id }); }
+    } else this.blkRun = 0;
   }
 
   auditSwap(i, j, ci, cj) { this.swapTracks(i, j); const a = this.tracks[i], b = this.tracks[j]; if (ci && ci.feat) a.app = { ...ci.feat }; if (cj && cj.feat) b.app = { ...cj.feat }; }
@@ -487,7 +488,9 @@ export class Tracker {
       } else this.struckRun = 0;
       const cue = this.tracks[0];
       // a struck ball keeps moving on the next frame; a ball picked up and placed by hand does not
-      if (cue.status === 'active' && cue.missing === 0 && !cue.rest && Math.hypot(cue.rv[0], cue.rv[1]) > 0.25) this.cueRun = (this.cueRun || 0) + 1; else this.cueRun = 0;
+      // a stroke sends the cue ball somewhere (10 cm or more) or fast (1.5 m/s). A couple of centimetres of shuffling is the player placing it or nudging it with a hand or the stick.
+      const cueTravel = Math.hypot(cue.x - cue.restX, cue.y - cue.restY), cueSpeed = Math.hypot(cue.rv[0], cue.rv[1]);
+      if (cue.status === 'active' && cue.missing === 0 && !cue.rest && cueSpeed > 0.25 && (cueTravel >= 0.10 || cueSpeed > 1.5)) this.cueRun = (this.cueRun || 0) + 1; else this.cueRun = 0;
       if (this.cueRun >= 2) { this.cueRun = 0; this.startShot(t, events, 'cue'); }
     }
     if (!this.shot) return;
@@ -522,6 +525,17 @@ export class Tracker {
       rec.maxSpeed = this.shot.maxSpeed; rec.duration = t - this.shot.t0; rec.id = this.shot.id;
       rec.start = this.shot.start; rec.end = {}; for (const tr of this.tracks) rec.end[tr.id] = tr.status === 'active' ? [tr.x, tr.y] : null;
       rec.trails = {}; for (const id in this.trails) if (this.trails[id].length > 1) rec.trails[id] = this.trailFor(+id, this.shot.events);   // balls roll straight between contacts: drop the detection wobble
+      // Fast rolls blur and are lost between frames, so the first touch is sometimes never seen. But a ball that dropped, or that now sits somewhere else,
+      // was struck: infer the first contact from that instead of accusing the player of hitting nothing.
+      if (rec.firstContact == null) {
+        const potted = rec.pots.filter((i) => i !== 0);
+        let who = potted.length ? potted[0] : null;
+        if (who == null) {
+          const c0 = rec.start[0]; let bd = 1e9;
+          for (const id in rec.start) { if (+id === 0 || !rec.end[id]) continue; const mv = Math.hypot(rec.end[id][0] - rec.start[id][0], rec.end[id][1] - rec.start[id][1]); if (mv > 0.03 && c0) { const d0 = Math.hypot(rec.start[id][0] - c0[0], rec.start[id][1] - c0[1]); if (d0 < bd) { bd = d0; who = +id; } } }
+        }
+        if (who != null) { rec.firstContact = who; rec.inferredContact = true; rec.railAfterContact = true; }
+      }
       this.lastShot = rec;
       events.push({ type: 'shotEnd', t, rec });
       this.shot = null; this.breakPending = false;

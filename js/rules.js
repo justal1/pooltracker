@@ -105,7 +105,7 @@ export class Game {
     else if (remBefore > 0) allowed = (i) => typeOf(i) === me.group;
     else allowed = (i) => i === 8;
     if (rec.firstContact == null) reasons.push('No ball contacted');
-    else if (!allowed(rec.firstContact)) reasons.push(`Wrong ball first (${rec.firstContact})`);
+    else if (!rec.inferredContact && !allowed(rec.firstContact)) reasons.push(`Wrong ball first (${rec.firstContact})`);       // a contact worked out afterwards from a pot or a moved ball is not evidence of which ball was hit first
     if (rec.firstContact != null && !pots.length && !rec.railAfterContact) reasons.push('No rail after contact');
     if (scratch) reasons.push('Cue ball potted');
     const foul = reasons.length > 0;

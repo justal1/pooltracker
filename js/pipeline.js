@@ -135,8 +135,13 @@ export class Pipeline {
     let dets = this.vision.detect();
     if (this.ballSetMode === 'auto') this.pickBallSet(dets);
     const rk = completeRack(dets, this.vision, BALL_R); dets = rk.dets; this.rackFit = rk.fit; this.rackWhy = rk.why;
-    if (BALLSET.name === 'uk') ukRelabel(dets);
-    const ids = this.tracker.init(dets, t, rk.fit && rk.fit.matched >= 12 ? rk.centre : -1); this.startCount = ids.length; this.tracker.markCueAmbiguity(BALLSET.name === 'uk'); this.model.reset(); this.audit.reset();
+    let cueDet = null;
+    if (BALLSET.name === 'uk' && rk.fit && rk.fit.matched >= 12 && dets.length >= 14) {       // a racked table: the cue ball is the one ball that is not part of the cluster
+      const lone = dets.filter((d) => !d.weak && dets.filter((o) => o !== d && Math.hypot(o.x - d.x, o.y - d.y) < 3.4 * this.tracker.r).length < 2);
+      if (lone.length === 1 && lone[0].feat && lone[0].feat.white >= 0.35) cueDet = lone[0];
+    }
+    if (BALLSET.name === 'uk') ukRelabel(dets, cueDet);
+    const ids = this.tracker.init(dets, t, rk.fit && rk.fit.matched >= 12 ? rk.centre : -1); this.startCount = ids.length; this.tracker.markCueAmbiguity(BALLSET.name === 'uk' && !cueDet);       // known from the rack (the lone ball): nothing to guess this.model.reset(); this.audit.reset();
     this.game.reset();
     this.results = []; this.log = [];
     this.practice = { shots: 0, pots: 0, streak: 0, best: 0, scratches: 0, cleared: null };
@@ -317,9 +322,10 @@ export class Pipeline {
 
 /** UK set: the cue ball and the yellows are all "white" under strong light. There is exactly one cue ball, so among the whitish balls the
  *  coolest (least cream) one is the cue and the rest are yellows. */
-function ukRelabel(dets) {
+function ukRelabel(dets, cueDet = null) {
   const white = dets.filter((d) => d.feat && !d.weak && d.feat.white >= 0.4 && Math.max(d.scores[0], d.scores[9]) > 0.15 && Math.max(...d.scores.slice(1, 8)) < 0.3);
   if (!white.length) return;
   white.sort((a, b) => (a.feat.cream + a.feat.warm) - (b.feat.cream + b.feat.warm));
+  if (cueDet) { const k = white.indexOf(cueDet); if (k >= 0) white.splice(k, 1); white.unshift(cueDet); }
   white.forEach((d, i) => { d.scores = new Float32Array(16); if (i === 0) d.scores[0] = 1; else for (let k = 9; k <= 15; k++) d.scores[k] = 0.9; d.best = 1; });
 }

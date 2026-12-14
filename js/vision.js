@@ -743,7 +743,7 @@ export class TableVision {
     for (let k = 0; k < hs.length; k += 3) if (hueDist(hs[k], ph) < 30) { const a = hs[k] * Math.PI / 180; sc += Math.cos(a); sn_ += Math.sin(a); ss += hs[k + 1]; sv += hs[k + 2]; sn++; }
     let hue = ph;
     if (sn) { hue = Math.atan2(sn_, sc) * 180 / Math.PI; if (hue < 0) hue += 360; }
-    return { white: white / n, dark: dark / n, chroma: chroma / n, tint: tint / n, hue, sat: sn ? ss / sn : 0, val: sn ? sv / sn : 0, warm: wn ? wsum / wn : 0, dim: dim / n, lsat: ln ? lsat / ln : 0, cream: cream / (Math.PI * rr * rr) };
+    return { white: white / n, dark: dark / n, chroma: chroma / n, tint: tint / n, hue, sat: sn ? ss / sn : 0, val: sn ? sv / sn : 0, warm: wn ? wsum / wn : 0, dim: dim / n, lsat: ln ? lsat / ln : 0, cream: cream / (Math.PI * rr * rr), chue: this.clothHSV ? hueDist(hue, this.clothHSV[0]) : 180 };
   }
 }
 
@@ -756,7 +756,10 @@ export function classify(f, set = BALLSET.name) {
     const colour = smoothstep(0.0005, 0.004, f.chroma) * smoothstep(0.25, 0.35, f.sat);       // reds are often mostly pink highlight: even a little real chroma counts
     const red = redHue * colour;
     const yellow = Math.max(warmHue * colour, Math.max(smoothstep(0.045, 0.12, f.warm), smoothstep(0.02, 0.06, f.cream)) * smoothstep(0.3, 0.55, f.white + f.chroma)) * (1 - red);
-    sc[8] = Math.max(smoothstep(0.35, 0.6, f.dark), smoothstep(0.2, 0.45, f.dim) * (1 - smoothstep(0.1, 0.25, f.chroma))) * (1 - yellow) * (1 - red);
+    // a black ball under a bright light is not dark: its shell is a dark slate that picks up the colour of the cloth, plus a big blown-out highlight.
+    // So: strongly coloured in (nearly) the cloth's own hue, with little white. Nothing else on the table looks like that, apart from shadows, which are not balls.
+    const slate = f.chue === undefined ? 0 : (1 - smoothstep(25, 45, f.chue)) * smoothstep(0.4, 0.6, f.chroma) * (1 - smoothstep(0.35, 0.55, f.white));
+    sc[8] = Math.max(smoothstep(0.35, 0.6, f.dark), smoothstep(0.2, 0.45, f.dim) * (1 - smoothstep(0.1, 0.25, f.chroma)), slate) * (1 - yellow) * (1 - red);
     sc[0] = smoothstep(0.5, 0.78, f.white) * (1 - smoothstep(0.02, 0.07, f.warm)) * (1 - smoothstep(0.02, 0.06, f.cream)) * (1 - smoothstep(0.1, 0.3, f.chroma)) * (1 - red);
     for (let i = 1; i <= 7; i++) { sc[i] = red * 0.9; sc[i + 8] = yellow * 0.9; }
     return sc;
