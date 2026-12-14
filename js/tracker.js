@@ -187,7 +187,7 @@ export class Tracker {
 
     // relocation: unmatched detections that look like a missing / pocketed / absent ball (ball in hand, re-spot)
     dets.forEach((d, j) => {
-      if (usedDet.has(j) || d.hand) return;      // a detection inside a hand/arm/cue blob must not bring a ball back
+      if (usedDet.has(j) || d.hand || this.bigMoving) return;      // a detection inside a hand/arm/cue blob (or while anything big moves) must not bring a ball back
       let k = 0, bs = 0; for (let i = 0; i < 16; i++) if (d.scores[i] > bs) { bs = d.scores[i]; k = i; }
       if (bs < 0.5) return;
       if (fgProbe && fgProbe(d.x, d.y, 1.8 * this.r) > 0.7) return;     // surrounded by non-cloth: a watch or knuckle on an arm, not a ball that reappeared
@@ -232,7 +232,7 @@ export class Tracker {
     }
 
     this.resolveCueAmbiguity(events, t);
-    if (!this.quiet || this.shot) this.detectContacts(events, t, dt);
+    if ((!this.quiet && !this.bigMoving) || this.shot) this.detectContacts(events, t, dt);
     this.shotLogic(events, t, dt);
     this.repairIdentities(events, t);
     this.checkDisturbance(events, t);
@@ -438,6 +438,7 @@ export class Tracker {
 
   checkDisturbance(events, t) {
     if (this.shot) { this.reanchor = true; this.disturbed = []; return; }
+    if (this.bigMoving) { this.stillFrames = 0; return; }
     for (const e of events) if (e.type === 'placed') delete this.anchor[e.id];
     if (this.anyMoving() || (this.stillFrames || 0) < 10) return;
     const act = this.tracks.filter((tr) => tr.status === 'active');

@@ -219,6 +219,8 @@ export class Pipeline {
     if (this.frameNo % 150 === 0 && !this.tracker.anyMoving() && !this.settle) v.updateCloth();
     let dets = v.detect();
     if (this.dropRate) dets = dets.filter(() => Math.random() >= this.dropRate);     // stress test: pretend the camera misses some balls each frame
+    this.tracker.bigMoving = !!v.bigMoving;
+    if (v.bigMoving) dets = dets.filter((d) => !d.big && !d.hand);       // a person or a bag walking over the table is not a set of balls
     this.lastDets = dets;
     this.tracker.restScale = v.par ? 2.4 : 1;        // tilted view: stopped balls wobble by millimetres, not tenths of one
     // stay quiet until the picture has actually stopped changing: while the exposure settles, ball centres slide by centimetres and would look like shots
@@ -234,7 +236,7 @@ export class Pipeline {
     this.model.update(this.tracker, t, (x, y, r) => Math.max(v.fgAt(x, y, r), v.presentAt(x, y, r)));
     if (this.fitting !== false) this.fitter.observe(this.tracker, t);
     if (this.started && !this.settle && this.frameNo % 15 === 0) this.tracker.checkBlack(events, t);
-    if (this.auditing !== false && !this.settle) for (const e of this.audit.update(this, dets, t)) {
+    if (this.auditing !== false && !this.settle && !v.bigMoving) for (const e of this.audit.update(this, dets, t)) {
       events.push(e);
       if (e.kind === 'remove') this.addLog(t, `Table check: ball ${e.id === 0 ? '(cue)' : e.id} is not on the table (nothing there), removed`, 'info');
       else if (e.kind === 'move') this.addLog(t, `Table check: ball ${e.id === 0 ? '(cue)' : e.id} was not where I thought, moved it`, 'info');

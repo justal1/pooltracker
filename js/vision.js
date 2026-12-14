@@ -662,8 +662,16 @@ export class TableVision {
     for (const d of out) {
       if (!d.lab) { d.intr = 0; d.hand = false; continue; }
       const c = info[d.lab], extra = c.area - c.n * ball * 1.45;     // each ball plus its shadow/rim is about 1.2-1.45 ball areas
-      d.intr = Math.max(0, extra / ball); d.hand = d.intr > 2.2;
+      d.intr = Math.max(0, extra / ball); d.hand = d.intr > 2.2; d.big = d.intr > 3.5;        // part of something much bigger than a ball (a body, a bag)
     }
+    // is something much bigger than a ball moving about on the table? the foreground not explained by balls, and how much of the mask changed since last frame
+    const L2 = this.L * s, W2 = this.W * s, x0 = Math.ceil(m), y0 = Math.ceil(m), x1 = Math.floor(L2 - m), y1 = Math.floor(W2 - m);
+    let fgN = 0, xor = 0; const pf = this.prevFg2 && this.prevFg2.length === n ? this.prevFg2 : null;
+    for (let j = y0; j < y1; j += 2) for (let i = x0; i < x1; i += 2) { const p = j * ww + i; if (fg2[p]) fgN++; if (pf && pf[p] !== fg2[p]) xor++; }
+    this.prevFg2 = (this.prevFg2 && this.prevFg2.length === n) ? this.prevFg2 : new Uint8Array(n); this.prevFg2.set(fg2);
+    const unexplained = Math.max(0, fgN * 4 - out.length * 1.45 * ball) / ball, change = xor * 4 / ball;
+    this.bigMoving = !!pf && unexplained > 14 && change > 4;
+    this.bigInfo = { unexplained, change };
   }
 
   /** Fraction of non-cloth (foreground) pixels in a disc at table coords (metres). Used to tell "hidden" from "potted". */
