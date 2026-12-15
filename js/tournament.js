@@ -12,6 +12,25 @@ export function archive(t) {
   try { const h = history(); h.unshift({ name: t.name, format: t.format, champion: t.champion, players: t.names.length, date: Date.now(), matches: t.results.length }); localStorage.setItem(HKEY, JSON.stringify(h.slice(0, 30))); } catch (e) { /* ignore */ }
 }
 
+/** Names match regardless of case and spacing ("ann " = "Ann"). */
+export const norm = (s) => String(s == null ? '' : s).trim().replace(/\s+/g, ' ').toLowerCase();
+export const openFixtures = (t) => (t && !t.done ? t.fixtures.filter((f) => f.winner == null && f.b !== BYE) : []);
+/** The open fixture between two names, in either order, and the two names as the tournament spells them. */
+export function findOpen(t, a, b) {
+  const x = norm(a), y = norm(b);
+  return openFixtures(t).find((f) => (norm(f.a) === x && norm(f.b) === y) || (norm(f.a) === y && norm(f.b) === x)) || null;
+}
+/** A tournament as plain data for a file. */
+export const exportJSON = (t) => JSON.stringify({ app: 'pocketbilliards-tournament', v: 1, name: t.name, format: t.format, best: t.best, names: t.names, results: t.results }, null, 1);
+/** Rebuild a tournament from an exported file (replaying its results). Returns null if the file is not one. */
+export function restore(text) {
+  let o; try { o = JSON.parse(text); } catch (e) { return null; }
+  if (!o || o.app !== 'pocketbilliards-tournament' || !Array.isArray(o.names) || o.names.length < 2 || !['rr', 'ko'].includes(o.format)) return null;
+  const t = build(String(o.name || 'Tournament').slice(0, 60), o.names.map(String), o.format, Math.max(1, Math.min(9, +o.best || 1)));
+  for (const r of Array.isArray(o.results) ? o.results : []) { if (!r || !record(t, String(r.a), String(r.b), String(r.winner), { pots: r.pots, fouls: r.fouls })) return null; }
+  return t;
+}
+
 export function shuffle(a) { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
 
 /** Round robin pairings by the circle method. */
@@ -53,8 +72,11 @@ export const nextFixture = (t) => (t && !t.done ? t.fixtures.find((f) => f.winne
 
 /** Record one finished game. extra = {pots:{name:n}, fouls:{name:n}}. Returns the fixture, or null if no open fixture matched. */
 export function record(t, a, b, winner, extra = {}) {
-  const f = t && !t.done && t.fixtures.find((x) => x.winner == null && x.b !== BYE && ((x.a === a && x.b === b) || (x.a === b && x.b === a)));
-  if (!f || (winner !== a && winner !== b)) return null;
+  const f = t && !t.done && findOpen(t, a, b);
+  if (!f) return null;
+  winner = norm(winner) === norm(f.a) ? f.a : norm(winner) === norm(f.b) ? f.b : null;
+  if (!winner) return null;
+  const canon = (m) => Object.fromEntries(Object.entries(m || {}).map(([k, v]) => [norm(k) === norm(f.a) ? f.a : norm(k) === norm(f.b) ? f.b : k, v])); extra = { pots: canon(extra.pots), fouls: canon(extra.fouls) };
   f.w[winner] = (f.w[winner] || 0) + 1; if (f.w[winner] >= t.best) f.winner = winner;
   t.results.push({ a: f.a, b: f.b, winner, pots: extra.pots || {}, fouls: extra.fouls || {}, t: Date.now() });
   if (t.format === 'rr') { if (t.fixtures.every((x) => x.winner != null)) { t.done = true; const s = standings(t); t.champion = s[0] ? s[0].name : null; } } else advance(t);

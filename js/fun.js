@@ -56,10 +56,12 @@ export function initFun(o) {
   document.body.appendChild(cv); const g = cv.getContext('2d');
   const fit = () => { const d = Math.min(2, window.devicePixelRatio || 1); cv.width = Math.round(innerWidth * d); cv.height = Math.round(innerHeight * d); g.setTransform(d, 0, 0, d, 0, 0); };
   fit(); addEventListener('resize', fit);
+  const calm = () => !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);      // the device asks for less motion
   const parts = [], pops = []; let raf = 0, last = 0, party = false, sound = false, combo = { n: 0, t: 0 };
   const RAIN = (k) => `hsl(${(k * 47) % 360} 95% 60%)`;
 
   function burst(x, y, { n = 28, colors = ['#fff', '#ffd24a'], power = 1, up = true } = {}) {
+    if (calm()) n = Math.ceil(n * 0.2);
     for (let k = 0; k < n; k++) {
       const a = (up ? -Math.PI / 2 : 0) + (Math.random() - 0.5) * (up ? 2.6 : 6.28), v = (180 + Math.random() * 380) * power;
       parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, rot: Math.random() * 6, vr: (Math.random() - 0.5) * 14, w: 5 + Math.random() * 7, h: 3 + Math.random() * 5, c: colors[(Math.random() * colors.length) | 0], life: 1.3 + Math.random() * 0.9, age: 0, round: Math.random() < 0.3 });
@@ -78,7 +80,7 @@ export function initFun(o) {
     }
     for (let i = pops.length - 1; i >= 0; i--) {
       const q = pops[i]; q.age += dt; if (q.age > q.life) { pops.splice(i, 1); continue; }
-      const k = q.age / q.life, sc = k < 0.15 ? 0.5 + (k / 0.15) * 0.9 : 1.4 - Math.min(0.4, (k - 0.15)), y = q.y - 70 * Math.sqrt(k);
+      const k = q.age / q.life, sc = calm() ? 1 : k < 0.15 ? 0.5 + (k / 0.15) * 0.9 : 1.4 - Math.min(0.4, (k - 0.15)), y = calm() ? q.y : q.y - 70 * Math.sqrt(k);
       g.save(); g.globalAlpha = k > 0.7 ? 1 - (k - 0.7) / 0.3 : 1; g.translate(q.x, y); g.scale(sc, sc); g.font = `900 ${q.size}px system-ui, sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle';
       g.lineWidth = 6; g.strokeStyle = 'rgba(0,0,0,.65)'; g.lineJoin = 'round'; g.strokeText(q.text, 0, 0); g.fillStyle = q.color; g.fillText(q.text, 0, 0); g.restore();
     }
@@ -119,7 +121,7 @@ export function initFun(o) {
       const uk = o.uk(), col = o.ballColor(ev.id), word = uk ? (ev.id === 8 ? 'EIGHT!' : ev.id < 8 ? 'RED!' : 'YELLOW!') : `${ev.id}!`;
       const big = ev.id === 8 || combo.n > 1, colors = party ? [RAIN(0), RAIN(2), RAIN(4), RAIN(6), '#fff'] : [col, '#fff', '#ffd24a', col];
       burst(at.x, at.y, { n: (party ? 90 : 34) + combo.n * 12, colors, power: big ? 1.25 : 1 });
-      pop(combo.n > 1 ? ['', '', 'DOUBLE!', 'TRIPLE!', 'QUAD!'][Math.min(4, combo.n)] || `x${combo.n}!` : word, at.x, at.y - 10, party ? RAIN(Math.floor(now / 90)) : (ev.id === 8 ? '#ffd24a' : '#fff'), big ? 40 : 32);
+      pop(combo.n > 1 ? ['', '', 'DOUBLE!', 'TRIPLE!', 'QUAD!'][Math.min(4, combo.n)] || `x${combo.n}!` : word, at.x, at.y - 10, party ? RAIN(calm() ? 3 : Math.floor(now / 400)) : (ev.id === 8 ? '#ffd24a' : '#fff'), big ? 40 : 32);
       sPot(combo.n);
     },
     /** A game ended. */
@@ -132,6 +134,7 @@ export function initFun(o) {
     setParty(on) { party = !!on; document.body.classList.toggle('party', party); },
     setSound(on) { sound = !!on; if (sound) { ac = ac || new (window.AudioContext || window.webkitAudioContext)(); if (ac.state === 'suspended') ac.resume(); tone(784, 0, 0.12, 'triangle'); } },
     get party() { return party; },
+    get calm() { return calm(); },
     /** Show everything once, so the person can see what it looks like. */
     preview() {
       const w = innerWidth, h = innerHeight; this.pot({ id: 3, pocket: 1 }); setTimeout(() => this.pot({ id: 11, pocket: 4 }), 500); setTimeout(() => this.pot({ id: 8, pocket: 2 }), 1000);

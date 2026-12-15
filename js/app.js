@@ -19,6 +19,9 @@ import { PRESETS } from './presets.js';
 import { initFun } from './fun.js';
 import * as TN from './tournament.js';
 import * as THEME from './themes.js';
+import { initTournUI, loadNextFixture, renderTourn, tournResult, tournAbandoned } from './tournui.js';
+import { initPaths, strokeSmooth } from './paths.js';
+import { initPrediction, POCKET_NAMES, drawCueStick, drawPrediction, getPrediction } from './prediction.js';
 const SHOTS = new ShotStore();
 const PROF = new Profiles();
 
@@ -471,106 +474,6 @@ function ballDisc(c, x, y, r, id, alpha = 1) {
     c.fillStyle = '#111'; c.font = `bold ${Math.round(r * 0.62)}px system-ui,sans-serif`; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(String(id), x, y + r * 0.04); c.restore();
   }
 }
-
-const POCKET_NAMES = ['top-left', 'top-middle', 'top-right', 'bottom-left', 'bottom-middle', 'bottom-right'];
-const angDiff = (a, b) => Math.abs(((a - b + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
-
-/** Prediction for the current stick direction, recomputed only when the aim, the balls or the power change. */
-function getPrediction(now) {
-  const pipe = S.pipe, ai = pipe.aimInfo, cue = pipe.tracker.tracks[0];
-  if (!$('chkAim').checked || !ai || cue.status !== 'active' || cue.missing > 0 || pipe.tracker.shot) { S.pred = null; return null; }
-  const speed = +$('selPower').value;
-  // the aim angle is re-estimated from the picture every frame and twitches by a degree or two: follow it smoothly (a real re-aim, a jump of ~20 degrees that persists, is followed after half a second)
-  let sm = S.aimSm;
-  if (!sm || now - sm.t > 1500) sm = S.aimSm = { angle: ai.angle, t: now, jumpT: 0 };
-  else {
-    let d = ai.angle - sm.angle; d = Math.atan2(Math.sin(d), Math.cos(d));
-    if (Math.abs(d) > 0.35) { sm.jumpT = sm.jumpT || now; if (now - sm.jumpT > 500) { sm.angle = ai.angle; sm.jumpT = 0; } } else { sm.jumpT = 0; sm.angle += d * 0.15; }
-    sm.t = now;
-  }
-  const aimAng = sm.angle;
-  const sig = pipe.tracker.tracks.map((t) => (t.status === 'active' ? `${(t.x * 500) | 0},${(t.y * 500) | 0}` : 'x')).join('|');
-  const p = S.pred;
-  if (p && p.sig === sig && p.speed === speed && (angDiff(p.angle, aimAng) < 0.003 || now - p.t < 150)) return p;
-  const { L, W } = tableDims();
-  const res = predictAim(L, W, pipe.tracker.tracks, aimAng, speed);
-  S.pred = { angle: aimAng, sig, speed, t: now, res, conf: ai.conf };
-  return S.pred;
-}
-
-/** The detected cue stick, drawn in the twin: tip just behind the cue ball, running back along the detected line. */
-function drawCueStick(c, r) {
-  const pipe = S.pipe, ai = pipe.aimInfo, cue0 = pipe.tracker.tracks[0], now = performance.now(), ps = S.stick;
-  const live = ai && $('chkAim').checked && !S.drillSetup && cue0.status === 'active' && cue0.missing === 0 && !pipe.tracker.shot;
-  if (live) {
-    // smooth the pose so it glides rather than twitches: a reading far from the shown angle must persist before it is followed
-    const gapNew = Math.min(0.4, Math.max(0.012, ai.tip || 0.02));
-    if (!ps || now - ps.seen > 1500) S.stick = { angle: ai.angle, gap: gapNew, seen: now, alpha: 0, bx: cue0.x, by: cue0.y };
-    else {
-      let d = ai.angle - ps.angle; d = Math.atan2(Math.sin(d), Math.cos(d));
-      if (Math.abs(d) > 0.35) { ps.jumpT = ps.jumpT || now; if (now - ps.jumpT > 500) { ps.angle = ai.angle; ps.jumpT = 0; } }
-      else { ps.jumpT = 0; ps.angle += d * 0.2; }
-      ps.gap += (gapNew - ps.gap) * 0.25; ps.seen = now; ps.bx = cue0.x; ps.by = cue0.y;
-    }
-    S.stick.alpha = Math.min(1, S.stick.alpha + 0.12); S.stick.fade = now;
-  }
-  const st = S.stick;
-  if (!st) return;
-  if (!live) { st.alpha = Math.max(0, st.alpha - (now - (st.fade || now)) / 450); st.fade = now; }       // after the strike it stays put and fades out
-  if (st.alpha <= 0.01) return;
-  const gap = st.gap, len = 0.75, ca = Math.cos(st.angle), sa = Math.sin(st.angle), conf = ai ? ai.conf : 40;
-  const cue = { x: st.bx, y: st.by };
-  const [x0, y0] = toTop(cue.x - ca * gap, cue.y - sa * gap), [x1, y1] = toTop(cue.x - ca * (gap + len), cue.y - sa * (gap + len));
-  const nx = -(y1 - y0), ny = x1 - x0, nl = Math.hypot(nx, ny) || 1, wt = r * 0.32, wb = r * 0.62;
-  c.save(); c.lineCap = 'round';
-  c.globalAlpha = st.alpha * (0.6 + 0.4 * Math.min(1, conf / 40 || 0.6));
-  c.fillStyle = '#d9b27a'; c.strokeStyle = 'rgba(0,0,0,.55)'; c.lineWidth = 1.2;
-  c.beginPath(); c.moveTo(x0 + nx / nl * wt, y0 + ny / nl * wt); c.lineTo(x1 + nx / nl * wb, y1 + ny / nl * wb); c.lineTo(x1 - nx / nl * wb, y1 - ny / nl * wb); c.lineTo(x0 - nx / nl * wt, y0 - ny / nl * wt); c.closePath(); c.fill(); c.stroke();
-  c.fillStyle = '#5aa0d8'; const tx = x0 + (x1 - x0) * 0.025, ty = y0 + (y1 - y0) * 0.025;     // blue chalked tip
-  c.beginPath(); c.arc(x0, y0, wt * 1.05, 0, 7); c.fill();
-  c.strokeStyle = 'rgba(0,0,0,.35)'; c.lineWidth = wb * 0.5; c.beginPath(); c.moveTo(x0 + (x1 - x0) * 0.78, y0 + (y1 - y0) * 0.78); c.lineTo(x1, y1); c.stroke();   // dark butt
-  c.restore();
-}
-
-function drawPrediction(c, pred, s, r) {
-  const { main, lo, hi } = pred.res;
-  const line = (pts, style, w, dash) => { if (!pts || pts.length < 2) return; c.strokeStyle = style; c.lineWidth = w; c.setLineDash(dash || []); strokeSmooth(c, pts, 0.004); c.setLineDash([]); };
-  c.save(); c.lineJoin = 'round'; c.lineCap = 'round';
-  const swath = (pts, style) => { c.save(); c.globalAlpha = 0.3; line(pts, style, 2 * r); c.restore(); };       // the path as wide as the ball: where its edges will run
-  // uncertainty cone: the cue ball's path up to contact and the first object ball's path, at +/- the aim error
-  for (const v of [lo, hi]) {
-    if (v.paths[0]) line(v.paths[0].slice(0, v.firstT !== null ? Math.max(2, Math.round(v.firstT * 30) + 1) : 40), 'rgba(255,255,255,.22)', 2);
-    if (v.firstContact !== null && v.paths[v.firstContact]) line(v.paths[v.firstContact].slice(0, 45), 'rgba(255,255,255,.2)', 2);
-  }
-  // other balls knocked about
-  for (const id in main.paths) { if (+id === 0 || +id === main.firstContact) continue; line(main.paths[id], 'rgba(255,255,255,.45)', 2, [3, 5]); }
-  // object ball and cue ball
-  if (main.firstContact !== null) { const col = ballCss(main.firstContact) === 'rgb(20,20,22)' ? '#888' : ballCss(main.firstContact); swath(main.paths[main.firstContact], col); line(main.paths[main.firstContact], col, 2); }
-  swath(main.paths[0], '#ffffff'); line(main.paths[0], 'rgba(255,255,255,.9)', 2, [9, 6]);
-  // where every ball that moves is predicted to stop
-  for (const id in main.paths) {
-    const pts = main.paths[id]; if (+id === 0 || pts.length < 3) continue;
-    const e = pts[pts.length - 1], [ex, ey] = toTop(e[0], e[1]);
-    c.strokeStyle = +id === main.firstContact ? 'rgba(255,255,255,.85)' : 'rgba(255,255,255,.5)'; c.lineWidth = 2; c.setLineDash([3, 3]); c.beginPath(); c.arc(ex, ey, r, 0, 7); c.stroke(); c.setLineDash([]);
-    c.fillStyle = 'rgba(255,255,255,.75)'; c.font = `bold ${Math.round(r * 0.9)}px system-ui`; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(id, ex, ey);
-  }
-  // ghost ball where the cue ball meets the object ball
-  if (main.ghost) { const [gx, gy] = toTop(main.ghost[0], main.ghost[1]); c.strokeStyle = '#fff'; c.lineWidth = 2; c.beginPath(); c.arc(gx, gy, r, 0, 7); c.stroke(); c.fillStyle = 'rgba(255,255,255,.18)'; c.fill(); }
-  // pots
-  for (const e of main.events) if (e.type === 'pot' && e.id !== 0) {
-    const pk = [[0, 0], [tableDims().L / 2, 0], [tableDims().L, 0], [0, tableDims().W], [tableDims().L / 2, tableDims().W], [tableDims().L, tableDims().W]][e.pocket];
-    const [px, py] = toTop(pk[0], pk[1]); c.strokeStyle = '#7dffb2'; c.lineWidth = 4; c.beginPath(); c.arc(px, py, 0.1 * s, 0, 7); c.stroke();
-  }
-  if (main.cueEnd) { const [ex, ey] = toTop(main.cueEnd[0], main.cueEnd[1]); c.strokeStyle = 'rgba(255,255,255,.8)'; c.lineWidth = 2; c.setLineDash([3, 3]); c.beginPath(); c.arc(ex, ey, r, 0, 7); c.stroke(); c.setLineDash([]); }
-  else if (main.events.some((e) => e.type === 'pot' && e.id === 0)) { c.fillStyle = '#ff8a80'; c.font = 'bold 22px system-ui'; c.fillText('scratch', MARGIN + 12, MARGIN + 54); }
-  c.restore();
-  // caption
-  const pots = main.events.filter((e) => e.type === 'pot' && e.id !== 0);
-  const txt = main.firstContact === null ? 'Aim assist: no ball in the line of aim' : `Aim assist: hits ${main.firstContact}${pots.length ? ` · likely pots ${pots.map((e) => e.id).join(', ')} (${POCKET_NAMES[pots[0].pocket]})` : ' · no pot'}`;
-  c.fillStyle = 'rgba(0,0,0,.6)'; c.fillRect(MARGIN + 6, MARGIN + 6, c.measureText(txt).width + 24, 30);
-  c.fillStyle = '#e4efe8'; c.font = '600 17px system-ui'; c.textBaseline = 'middle'; c.textAlign = 'left'; c.fillText(txt, MARGIN + 18, MARGIN + 21);
-}
-
 // ------------------------------------------------------------------------------------------ drill mode
 const POCKET_XY = (k) => { const { L, W } = tableDims(); return [[0, 0], [L / 2, 0], [L, 0], [0, W], [L / 2, W], [L, W]][k]; };
 function drillMsg() {
@@ -644,33 +547,6 @@ function wireDrill() {
   drillMsg();
 }
 
-/** Smooth a ball's path for drawing. Detections wobble by a few millimetres, so the raw trail zigzags. Drop the wobble (Douglas-Peucker, a few mm),
- *  keep real bounces and collisions as sharp corners (a turn of more than ~35 degrees), and round everything between them with quadratic curves. */
-function smoothPts(pts, eps = 0.006) {
-  const P = []; for (const p of pts) { const q = P[P.length - 1]; if (!q || Math.hypot(p[0] - q[0], p[1] - q[1]) > 0.002) P.push([p[0], p[1]]); }
-  if (P.length < 3) return P;
-  const keep = new Uint8Array(P.length); keep[0] = keep[P.length - 1] = 1;
-  const stack = [[0, P.length - 1]];
-  while (stack.length) {
-    const [a, b] = stack.pop(); let md = 0, mi = -1; const dx = P[b][0] - P[a][0], dy = P[b][1] - P[a][1], L = Math.hypot(dx, dy) || 1e-9;
-    for (let i = a + 1; i < b; i++) { const d = Math.abs((P[i][0] - P[a][0]) * dy - (P[i][1] - P[a][1]) * dx) / L; if (d > md) { md = d; mi = i; } }
-    if (md > eps && mi > 0) { keep[mi] = 1; stack.push([a, mi], [mi, b]); }
-  }
-  return P.filter((_, i) => keep[i]);
-}
-function strokeSmooth(c, pts, eps) {
-  const P = smoothPts(pts, eps); if (P.length < 2) return;
-  const Q = P.map((p) => toTop(p[0], p[1])); c.beginPath(); c.moveTo(Q[0][0], Q[0][1]);
-  const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-  for (let i = 1; i < Q.length - 1; i++) {
-    const a = Q[i - 1], b = Q[i], d = Q[i + 1], u = [b[0] - a[0], b[1] - a[1]], v = [d[0] - b[0], d[1] - b[1]], lu = Math.hypot(...u) || 1, lv = Math.hypot(...v) || 1;
-    const turn = Math.acos(Math.max(-1, Math.min(1, (u[0] * v[0] + u[1] * v[1]) / (lu * lv))));
-    if (turn > 0.6) c.lineTo(b[0], b[1]);                                   // a real bounce or collision: keep the corner
-    else { const m1 = mid(a, b), m2 = mid(b, d); c.lineTo(m1[0], m1[1]); c.quadraticCurveTo(b[0], b[1], m2[0], m2[1]); }
-  }
-  c.lineTo(Q[Q.length - 1][0], Q[Q.length - 1][1]); c.stroke();
-}
-
 function drawTop() {
   const { L, W } = tableDims(), s = scaleTop(), th = Math.round(W * s), c = tctx;
   const pipe = S.pipe, tr = pipe.tracker, r = BALL_R * s;
@@ -680,7 +556,7 @@ function drawTop() {
   c.fillStyle = TC.rail; c.beginPath(); c.roundRect(0, 0, top.width, top.height, 22); c.fill();
   if (S.view === 'twin') {
     const g = c.createRadialGradient(top.width / 2, top.height / 2, 60, top.width / 2, top.height / 2, top.width * 0.6);
-    const hu = (performance.now() / 40) % 360; if (S.fun && S.fun.party) { g.addColorStop(0, `hsl(${hu} 70% 38%)`); g.addColorStop(1, `hsl(${(hu + 70) % 360} 75% 26%)`); } else { g.addColorStop(0, TC.feltA); g.addColorStop(1, TC.feltB); }
+    const hu = S.fun && S.fun.calm ? 200 : (performance.now() / 150) % 360;       // a slow drift (about a minute round), none if the device asks for less motion if (S.fun && S.fun.party) { g.addColorStop(0, `hsl(${hu} 70% 38%)`); g.addColorStop(1, `hsl(${(hu + 70) % 360} 75% 26%)`); } else { g.addColorStop(0, TC.feltA); g.addColorStop(1, TC.feltB); }
     c.fillStyle = g; c.fillRect(MARGIN, MARGIN, TW, th);
   } else if (S.view === 'cam' && pipe.calibrated) {
     const v = pipe.vision, wc = S.warpCanvas; if (wc.width !== v.ww || wc.height !== v.wh) { wc.width = v.ww; wc.height = v.wh; }
@@ -713,7 +589,7 @@ function drawTop() {
     c.lineWidth = Math.max(3, 2 * r); c.lineJoin = 'round';       // a trail is as wide as the ball itself
     for (const id in tr.trails) {
       const pts = tr.trailFor(+id); if (pts.length < 2) continue;
-      c.strokeStyle = S.fun && S.fun.party ? `hsl(${((+id) * 47 + performance.now() / 12) % 360} 95% 62%)` : id === '0' ? 'rgba(255,255,255,.75)' : ballCss(+id); c.globalAlpha = 0.42 * trailA; c.lineCap = 'round'; c.lineJoin = 'round';
+      c.strokeStyle = S.fun && S.fun.party ? `hsl(${((+id) * 47 + (S.fun.calm ? 0 : performance.now() / 60)) % 360} 95% 62%)` : id === '0' ? 'rgba(255,255,255,.75)' : ballCss(+id); c.globalAlpha = 0.42 * trailA; c.lineCap = 'round'; c.lineJoin = 'round';
       strokeSmooth(c, pts); c.globalAlpha = 1;
     }
   }
@@ -831,40 +707,11 @@ function kv(el, rows) { el.innerHTML = ''; for (const [k, v, cls] of rows) { con
 // Every shot and every game is logged against the names in the Game panel (see profiles.js for what is derived from it).
 function finishGame(winnerIdx, how) {
   const g = S.cg; S.cg = null; if (!g || !g.shots) return;
+  if (winnerIdx == null) tournAbandoned(g.names);
   if (S.fun && winnerIdx != null && g.names[winnerIdx]) S.fun.win(g.names[winnerIdx]);
   if (winnerIdx != null && g.names[winnerIdx] && S.tourn) tournResult(g.names[0], g.names[1], g.names[winnerIdx], { pots: Object.fromEntries(Object.entries(g.per || {}).map(([n, v]) => [n, v.pots])), fouls: Object.fromEntries(Object.entries(g.per || {}).map(([n, v]) => [n, v.fouls])) });
   earned(PROF.recordGame({ id: g.id, t: g.t0, dur: Math.round((Date.now() - g.t0) / 1000), table: g.table, names: g.names, winner: winnerIdx == null ? null : g.names[winnerIdx], how: how || '', shots: g.shots, per: g.per }));
   S.profDirty = true;
-}
-function tournResult(a, b, winner, extra) {
-  const t = S.tourn; if (!t || !TN.record(t, a, b, winner, extra)) return false;
-  TN.save(t); if (t.done) { TN.archive(t); TN.save(t); if (S.fun) S.fun.win(t.champion); flash(`${t.champion} wins ${t.name}!`); } else { flash('Result added to the tournament.'); loadNextFixture(false); }
-  renderTourn(); return true;
-}
-/** Put the next pair's names into the game panel. */
-function loadNextFixture(announce = true) {
-  const f = TN.nextFixture(S.tourn); if (!f) return;
-  $('nm0').value = f.a; $('nm1').value = f.b; for (const i of [0, 1]) S.pipe.game.players[i].name = $('nm' + i).value; renderGame();
-  if (announce) flash(`${f.a} vs ${f.b}: ready. Press Start / re-rack.`);
-}
-function renderTourn() {
-  const t = S.tourn, d = S.tnDraft || (S.tnDraft = []); $('tnSetup').style.display = t ? 'none' : ''; const b = $('tnBody'), strip = $('tnStrip'), nx = t && TN.nextFixture(t);
-  strip.hidden = !nx; if (nx) { strip.innerHTML = `<span>🏆 <b>${nx.a}</b> vs <b>${nx.b}</b> <span class="dim">· ${t.name}</span></span><button class="btn sm" id="tnStripGo">Set up</button>`; $('tnStripGo').onclick = () => loadNextFixture(); }
-  if (!t) {
-    b.innerHTML = '';
-    $('tnChips').innerHTML = d.map((n, i) => `<span class="tn-chip">${n.replace(/</g, '&lt;')}<button data-rm="${i}" aria-label="Remove ${n.replace(/"/g, '')}">×</button></span>`).join('') + (d.length ? `<button class="lnk" id="tnClear">clear</button>` : '');
-    $('tnChips').querySelectorAll('[data-rm]').forEach((el) => { el.onclick = () => { d.splice(+el.dataset.rm, 1); renderTourn(); }; });
-    const cl = $('tnClear'); if (cl) cl.onclick = () => { d.length = 0; renderTourn(); };
-    $('tnStart').disabled = d.length < 2; $('tnStart').textContent = d.length < 2 ? 'Add at least 2 players' : `Start tournament (${d.length} players)`;
-    $('tnHist').innerHTML = TN.historyView();
-    return;
-  }
-  b.innerHTML = TN.view(t) + `<div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap"><button class="btn sm" id="tnUndo" ${t.results.length ? '' : 'disabled'}>Undo last result</button><button class="btn sm" id="tnCopy">Copy results</button><button class="btn sm" id="tnEnd">${t.done ? 'Close' : 'End tournament'}</button></div>`;
-  const pl = $('tnPlay'); if (pl) pl.onclick = () => loadNextFixture();
-  b.querySelectorAll('[data-win]').forEach((el) => { el.onclick = () => { const [a, c, w] = el.dataset.win.split('|'); tournResult(a, c, w === 'a' ? a : c, {}); }; });
-  $('tnUndo').onclick = () => { S.tourn = TN.undo(t); TN.save(S.tourn); renderTourn(); flash('Last result undone.'); };
-  $('tnCopy').onclick = () => { const txt = TN.summary(t); (navigator.clipboard ? navigator.clipboard.writeText(txt) : Promise.reject()).then(() => flash('Results copied.'), () => { prompt('Copy the results:', txt); }); };
-  $('tnEnd').onclick = () => { if (t.done || confirm('End this tournament and clear its results?')) { if (t.done) TN.archive(t); S.tourn = null; TN.save(null); renderTourn(); } };
 }
 function earned(list) { if (list && list.length && S.fun) S.fun.achieve(list); if (list && list.length) { const b = list[list.length - 1]; flash(`Badge earned · ${b.name}: ${b.title}${list.length > 1 ? ` (+${list.length - 1} more)` : ''}`); } }
 function showProfiles() {
@@ -1229,6 +1076,10 @@ function wireNav() {
 }
 
 function wire() {
+  initPrediction({ $, MARGIN, S, tableDims, toTop, top });
+  initPaths({ toTop });
+  initTournUI({ $, S, flash, renderGame, top });
+  S.tournResult = tournResult;                                   // test hook
   wireNav(); wireBug(); wireCal(); wireProfiles(); wireMoved(); wireDrill(); wireClips();
   document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
   const openSim = () => { setMode('sim'); setSection('play'); };
