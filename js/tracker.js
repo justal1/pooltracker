@@ -515,7 +515,10 @@ export class Tracker {
       const sp = Math.hypot(tr.svx, tr.svy); if (sp > this.shot.maxSpeed) this.shot.maxSpeed = sp;
       if (tr.missing === 0) (this.trails[tr.id] ||= []).push([tr.x, tr.y, t]);       // only where the ball was actually seen: coasting guesses are not evidence
     }
-    if (moving.length) this.shot.stillT = 0; else this.shot.stillT += dt;
+    // a ball only holds the shot open if it is really travelling: a detection that flickers between moving and still (a ball at a cushion) is not a roll
+    if (moving.some((o) => Math.hypot(o.svx, o.svy) > 0.08 || o.missing > 0)) this.shot.stillT = 0; else this.shot.stillT += dt;
+    // a "shot" that has run far longer than any roll, with every ball slow, is one ball flickering between moving and still (a jittery detection): close it and call every ball still
+    if (t - this.shot.t0 > 14 && !moving.some((o) => Math.hypot(o.svx, o.svy) > 0.35)) { this.playerArrived(events, t); return; }
     // a quick follow-up: the cue ball has sat still for a moment while other balls were still rolling, and now takes off again. That is a second stroke,
     // so close this shot and open the next one rather than letting both merge into one record.
     const c = this.tracks[0], ok = c.status === 'active' && c.missing === 0, sh = this.shot;

@@ -269,24 +269,24 @@ export class Pipeline {
     if (T.shot || T.bigMoving) { this.grpRun = {}; return; }
     // the cue ball wearing a yellow's number: the cue is plain white with no cream tint (a blown-out yellow still has some), and a ball that looks
     // like that, resting, while the cue track is lost or is itself on a tinted ball, IS the cue ball
-    const cueLike = (tr) => tr.status === 'active' && tr.missing === 0 && tr.rest && tr.det && tr.det.feat && !tr.det.weak && tr.det.feat.cream < 0.25 && tr.det.feat.white > 0.8 && Math.abs(tr.det.feat.warm) < 0.08 && tr.det.feat.tint < 0.25;
+    const cueLike = (tr) => tr.status === 'active' && tr.missing === 0 && tr.rest && tr.det && tr.det.feat && !tr.det.weak && tr.det.feat.cream < 0.75 && tr.det.feat.white > 0.8;       // (the spots and the light on this part of the table raise the cue's cream a little: yellows stay above 0.78 and far less white)
     if (!this.noCueFix) {
       const cr = this.cueRun || (this.cueRun = {}), c0 = T.tracks[0];
-      const c0bad = c0.status === 'active' && (c0.missing > 8 || (c0.missing === 0 && c0.rest && c0.det && c0.det.feat && !c0.det.weak && !cueLike(c0)));
+      const c0bad = c0.status === 'active' && (c0.missing > 8 || (c0.missing === 0 && c0.rest && c0.det && c0.det.feat && !c0.det.weak && (c0.det.raw === 'R' || c0.det.raw === 'K' || !cueLike(c0))));
       for (let i = 1; i <= 15; i++) { if (i === 8) continue; cr[i] = c0bad && cueLike(T.tracks[i]) ? (cr[i] || 0) + 1 : 0; }
       const i = Object.keys(cr).map(Number).find((k) => cr[k] >= 8);
       if (i !== undefined && this.frameNo - (this.lastCueSwap || -999) > 90) { this.lastCueSwap = this.frameNo; T.swapTracks(0, i); this.cueRun = {}; events.push({ type: 'regroup', t, a: 0, b: i, cue: true }); this.addLog(t, `The white ball had been numbered ${i}: it is the cue ball.`); return; }
     }
-    const group = (i) => (i === 8 ? 'k' : i < 8 ? 'r' : 'y'), want = {}, run = this.grpRun || (this.grpRun = {});
-    for (let i = 1; i <= 15; i++) {
+    const group = (i) => (i === 0 ? 'w' : i === 8 ? 'k' : i < 8 ? 'r' : 'y'), want = {}, run = this.grpRun || (this.grpRun = {});
+    for (let i = 0; i <= 15; i++) {
       const tr = T.tracks[i];
       if (tr.status !== 'active' || tr.missing > 0 || !tr.rest || !tr.det || !tr.det.feat || tr.det.weak) { run[i] = 0; continue; }
-      const rg = tr.det.raw, sc = classify(tr.det.feat, 'uk'), g = rg ? (rg === 'K' ? 'k' : rg === 'R' ? 'r' : 'y') : (sc[8] > 0.6 ? 'k' : sc[1] > 0.6 ? 'r' : sc[9] > 0.45 ? 'y' : null);
+      const rg = tr.det.raw, sc = classify(tr.det.feat, 'uk'), g = rg ? (rg === 'K' ? 'k' : rg === 'R' ? 'r' : (rg === 'P' && cueLike(tr)) ? 'w' : 'y') : (sc[8] > 0.6 ? 'k' : sc[1] > 0.6 ? 'r' : sc[9] > 0.45 ? 'y' : sc[0] > 0.6 ? 'w' : null);
       if (g && g !== group(i)) { run[i] = (run[i] || 0) + 1; want[i] = g; } else run[i] = 0;
     }
     // a ball whose number belongs to the wrong group, with nobody visible to swap with: swap with a lost track of the right group
     // (a ball that was potted or hidden), so the visible ball gets a number from its own group
-    const lost = (g) => T.tracks.filter((q) => q.id !== 0 && q.id !== 8 && group(q.id) === g && q.status === 'active' && q.missing > 8).sort((a, b) => b.missing - a.missing);
+    const lost = (g) => T.tracks.filter((q) => q.id !== 8 && group(q.id) === g && q.status === 'active' && q.missing > 8).sort((a, b) => b.missing - a.missing);
     const ready = Object.keys(want).map(Number).filter((i) => run[i] >= 6);
     // the black ball is wearing another number: it takes the 8 (whoever had the 8 then gets checked in the next rounds)
     for (const i of ready) {
@@ -300,7 +300,7 @@ export class Pipeline {
     const blk = ready.find((i) => want[i] === 'k' && i !== 8 && run[i] >= 12);
     if (blk !== undefined && t8.status === 'active' && !(t8.missing === 0 && t8.det && isSlate(t8.det.feat)) && this.frameNo - (this.lastBlkSwap || -999) > 120) {
       this.lastBlkSwap = this.frameNo; T.swapTracks(8, blk); run[8] = run[blk] = 0; events.push({ type: 'regroup', t, a: 8, b: blk }); return; }
-    for (const g of ['r', 'y', 'k']) for (const h of ['r', 'y', 'k']) {
+    for (const g of ['r', 'y', 'k', 'w']) for (const h of ['r', 'y', 'k', 'w']) {
       if (g >= h) continue;
       const a = ready.filter((i) => group(i) === g && want[i] === h), b = ready.filter((i) => group(i) === h && want[i] === g);
       for (let k = 0; k < Math.min(a.length, b.length); k++) { T.swapTracks(a[k], b[k]); run[a[k]] = run[b[k]] = 0; events.push({ type: 'regroup', t, a: a[k], b: b[k] }); }
