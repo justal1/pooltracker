@@ -10,13 +10,14 @@
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="manifest" href="manifest.json">
 <link rel="stylesheet" href="css/style.css">
+<script type="module">import { apply, current } from "./js/themes.js"; apply(current(), false);</script>
 </head>
 <body>
 <header>
   <h1 id="logo" title="Replay the intro"><span class="dot"></span><span>Pocket<b>Billiards</b></span></h1>
   <div class="tabs" id="tabs">
     <button data-mode="camera" class="on">Camera</button>
-    <button data-mode="sim">Simulator</button>
+    <button data-mode="sim" id="tabSim" hidden>Simulator</button>
     <button data-mode="video">Video file</button>
   </div>
   <div class="chips">
@@ -27,23 +28,23 @@
   </div>
 <nav id="botnav" aria-label="Sections">
   <button data-sec="play" class="on"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg><span>Play</span></button>
-  <button data-sec="game"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke-width="2"/><circle cx="12" cy="12" r="3.2"/></svg><span>Game</span></button>
-  <button data-sec="table"><svg viewBox="0 0 24 24"><path d="M12 3v5M12 16v5M3 12h5M16 12h5" stroke-width="2" fill="none"/><circle cx="12" cy="12" r="3" fill="none" stroke-width="2"/></svg><span>Table</span></button>
+  <button data-sec="setup"><svg viewBox="0 0 24 24"><path d="M12 3v5M12 16v5M3 12h5M16 12h5" stroke-width="2" fill="none"/><circle cx="12" cy="12" r="3" fill="none" stroke-width="2"/></svg><span>Setup</span></button>
   <button data-sec="people"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.6"/><path d="M4.5 20c.8-4 4-6 7.5-6s6.700 2 7.500 6z"/></svg><span>Players</span></button>
-  <button data-sec="more"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10" stroke-width="2" fill="none"/><circle cx="16" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></svg><span>Settings</span></button>
+  <button data-sec="more"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10" stroke-width="2" fill="none"/><circle cx="16" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></svg><span>More</span></button>
 </nav>
 </header>
 
 <main>
   <div class="col">
-    <div id="guide" class="guide" data-sec="play" hidden>
+    <div id="guide" class="guide" data-sec="play setup" hidden>
       <div class="gstep" id="guideStep"></div>
       <div class="gtext" id="guideText"></div>
       <button class="btn pri big" id="guideBtn">Start camera</button>
+      <button class="lnk" id="guideDemo" style="margin-top:6px">No camera or video yet? Try the demo</button>
     </div>
-    <div id="strip" class="strip" data-sec="play" hidden><span class="dotlive"></span><span id="stripText"></span><span class="sp"></span><button class="btn sm" id="stripRack" title="Identify the balls again and start a new rack">Re-rack</button></div>
-    <div class="mvseg" id="mvSeg" data-sec="play"><button data-v="cam" class="on">Camera</button><button data-v="top">Table</button></div>
-    <div class="views" data-sec="play">
+    <div id="strip" class="strip" data-sec="play setup" hidden><span class="dotlive"></span><span id="stripText"></span><span class="sp"></span><button class="btn sm" id="stripRack" title="Identify the balls again and start a new rack">Re-rack</button></div>
+    <div class="mvseg" id="mvSeg" data-sec="play setup"><button data-v="cam" class="on">Camera</button><button data-v="top">Table</button></div>
+    <div class="views" data-sec="play setup">
       <section class="panel" id="pnlCam">
         <h2>Camera view <span class="sp"></span><button class="btn" id="btnAuto" style="padding:3px 10px;font-size:12px;text-transform:none;letter-spacing:0">Auto-detect table</button></h2>
         <div class="cv"><canvas id="raw" width="960" height="540"></canvas><div class="msg" id="rawMsg"></div></div>
@@ -54,27 +55,42 @@
         <div class="cv"><canvas id="top" width="1060" height="560"></canvas></div>
       </section>
     </div>
+    <div class="tn-strip" id="tnStrip" data-sec="play" hidden></div>
+    <section class="panel" data-sec="play" id="quick"><div class="pad"><div class="controls">
+  <button class="btn pri" id="btnStart" title="Identify every ball by colour and start a new game">Start / re-rack</button>
+  <label title="Finds the cue stick in the picture and predicts where the balls will go"><input type="checkbox" id="chkAim" checked> Aim assist</label>
+  <label><input type="checkbox" id="ovTrails" checked> Shot trails</label>
+  <label><input type="checkbox" id="ovFc" checked> Predicted paths</label>
+  <label title="Colourful mode: rainbow felt and trails, bigger confetti"><input type="checkbox" id="chkParty"> Party mode</label>
+  <label title="Little sounds when a ball drops and when you earn an achievement"><input type="checkbox" id="chkSound"> Sounds</label>
+  <button class="btn sm" id="btnFun" title="Show the celebrations and an achievement pop-up">Preview fun</button>
+</div></div></section>
+    <section class="panel vidbar vidonly hide" data-sec="play"><div class="pad"><div class="controls">
+          <input type="file" id="fileVid" accept="video/*">
+          <button class="btn" id="btnVidPlay">Play / pause</button>
+          <label title="Play slower. The app still reads every frame the file has, so a slower speed is only for watching">Speed <select id="selVidSpeed"><option value="1">1×</option><option value="0.5">½×</option><option value="0.25">¼×</option><option value="0.1">⅒×</option></select></label>
+          <input type="range" id="vidSeek" min="0" max="1000" step="1" value="0" style="flex:1 1 220px;min-width:180px" title="Drag to move through the video"> <span class="chip" id="vidTime">0:00 / 0:00</span>
+          <button class="btn" id="btnVidStep" title="Pause and move one frame forward">Step ▸</button>
+          <label title="Read every frame of the file one by one, as fast as the device manages (not in real time): the most precise way to follow fast shots"><input type="checkbox" id="chkVidAll"> Every frame</label>
+          <label title="If the file was filmed in slow motion and plays back slowed down, say by how much, so ball speeds and shot times come out right">Filmed slow-mo <select id="selVidSlo"><option value="1">no</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></label>
+        </div></div></section>
 
-    <section class="panel" data-sec="more">
-      <h2>Controls</h2>
+    <section class="panel" data-sec="setup">
+      <h2>Table &amp; display settings</h2>
       <div class="pad">
         <div class="controls" id="ctlCommon">
-          <button class="btn pri" id="btnStart" title="Identify every ball by colour and start a new game">Start / re-rack</button>
           <label>Table <select id="selTable"><option value="9ft">9 ft</option><option value="8ft">8 ft</option><option value="7ft" selected>7 ft</option><option value="6ft">6 ft</option></select></label>
           <label title="Spots and stripes, or UK reds and yellows. Auto looks at the balls when you press Start.">Balls <select id="selSet"><option value="auto">Auto</option><option value="us">Spots &amp; stripes</option><option value="uk">Reds &amp; yellows</option></select></label>
           <label>Quality <select id="selQuality"><option value="560">Fast (phones)</option><option value="680">Balanced</option><option value="800" selected>Full</option></select></label>
           <label title="Width of the cushion top between the cloth edge and the nose line, used by auto-detect">Cushion <input type="number" id="numCushion" value="50" min="0" max="120" step="1" style="width:64px"> mm</label>
         </div>
         <div class="controls" style="margin-top:8px">
-          <label><input type="checkbox" id="ovTrails" checked> Shot trails</label>
           <label><input type="checkbox" id="ovVel"> Velocity</label>
-          <label><input type="checkbox" id="ovFc" checked> Predicted paths</label>
           <label><input type="checkbox" id="ovDets"> Detections</label>
           <label title="Draw the cushions: the bold line is where the cushion meets the cloth (the playing edge), the shaded band is the cushion itself"><input type="checkbox" id="ovCush" checked> Cushions</label>
           <label class="simonly"><input type="checkbox" id="ovTruth"> Show truth</label>
         </div>
         <div class="controls" style="margin-top:8px">
-          <label title="Finds the cue stick in the picture and predicts where the balls will go"><input type="checkbox" id="chkAim" checked> Aim assist</label>
           <label>Assumed power <select id="selPower"><option value="1.2">Soft</option><option value="2.2" selected>Medium</option><option value="4">Hard</option></select></label>
           <label><input type="checkbox" id="chkPractice"> Solo practice (no rules)</label>
         </div>
@@ -93,15 +109,6 @@
         </div>
         <p class="hint simonly">Untick “Bot plays” to shoot yourself: drag back from the cue ball and release (further = harder). After a foul, click the table to place the cue ball.</p>
 
-        <div class="controls vidonly hide" style="margin-top:10px">
-          <input type="file" id="fileVid" accept="video/*">
-          <button class="btn" id="btnVidPlay">Play / pause</button>
-          <label title="Play slower. The app still reads every frame the file has, so a slower speed is only for watching">Speed <select id="selVidSpeed"><option value="1">1×</option><option value="0.5">½×</option><option value="0.25">¼×</option><option value="0.1">⅒×</option></select></label>
-          <input type="range" id="vidSeek" min="0" max="1000" step="1" value="0" style="flex:1 1 220px;min-width:180px" title="Drag to move through the video"> <span class="chip" id="vidTime">0:00 / 0:00</span>
-          <button class="btn" id="btnVidStep" title="Pause and move one frame forward">Step ▸</button>
-          <label title="Read every frame of the file one by one, as fast as the device manages (not in real time): the most precise way to follow fast shots"><input type="checkbox" id="chkVidAll"> Every frame</label>
-          <label title="If the file was filmed in slow motion and plays back slowed down, say by how much, so ball speeds and shot times come out right">Filmed slow-mo <select id="selVidSlo"><option value="1">no</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></label>
-        </div>
         <div class="controls camonly vidonly hide" style="margin-top:10px"><label title="Helps when white balls sit on pale cloth: darkens the cloth so the balls stand out">Contrast <select id="selEnh"><option value="off">Off</option><option value="auto">Auto</option><option value="strong">Strong</option></select></label></div>
         <div class="controls camonly vidonly hide" id="curveBox" style="margin-top:10px">
           <label class="chk" id="curveRow" title="Wide lenses bend the cushions. Tick this, then drag the yellow squares on the camera view until the green outline follows the curved cushions. The corners (green dots) can be dragged as usual."><input type="checkbox" id="curveOn"> Curved cushions</label>
@@ -125,7 +132,7 @@
       </div>
     </section>
 
-    <section class="panel camonly hide" id="camControls" data-sec="play">
+    <section class="panel camonly hide" id="camControls" data-sec="setup">
       <h2>Camera</h2>
       <div class="pad">
         <div class="controls" style="margin-bottom:8px"><label title="Helps when white balls sit on pale cloth: darkens the cloth so the balls stand out">Contrast <select id="selEnh2"><option value="off">Off</option><option value="auto">Auto</option><option value="strong">Strong</option></select></label>
@@ -147,14 +154,14 @@
       </div>
     </section>
 
-    <section class="panel" data-sec="play">
+    <section class="panel" data-sec="more">
       <h2>Event log</h2>
       <div id="log"></div>
     </section>
   </div>
 
   <div class="col">
-    <section class="panel" data-sec="game">
+    <section class="panel" data-sec="play">
       <h2>Game <span class="sp"></span><button class="btn" id="btnExport" style="padding:3px 10px;font-size:12px;text-transform:none;letter-spacing:0">Export JSON</button></h2>
       <div class="pad">
         <div class="players">
@@ -167,7 +174,7 @@
       </div>
     </section>
 
-    <section class="panel" id="calPanel" data-sec="table">
+    <section class="panel" id="calPanel" data-sec="setup">
       <h2>Table calibration <span class="sp"></span><button class="btn sm" id="calSave">Save table</button></h2>
       <div class="pad">
         <div class="hint">Do this once per table. It measures how <em>this</em> table plays, so the predicted paths and pots match it, and it remembers the balls' colours.</div>
@@ -193,7 +200,7 @@
       </div>
     </section>
 
-    <section class="panel" data-sec="game">
+    <section class="panel" data-sec="people" id="drillPanel">
       <h2>Drill <span class="sp"></span>
         <button class="btn" id="drillSet" style="padding:3px 10px;font-size:12px;text-transform:none;letter-spacing:0">Set up</button>
         <button class="btn" id="drillSkip" hidden style="padding:3px 10px;font-size:12px;text-transform:none;letter-spacing:0">No position zone</button>
@@ -206,7 +213,7 @@
       </div>
     </section>
 
-    <section class="panel" data-sec="game">
+    <section class="panel" data-sec="more">
       <h2>Video clips</h2>
       <div class="pad">
         <div class="controls" style="padding:0 0 8px">
@@ -237,14 +244,42 @@
       </div>
     </section>
 
-    <section class="panel" data-sec="game">
+    <section class="panel" data-sec="play">
       <h2>Last shot</h2>
       <div class="pad"><div class="kv" id="lastShot"><span>–</span><span>no shots yet</span></div></div>
     </section>
 
-    <section class="panel" data-sec="game">
+    <section class="panel" data-sec="people" id="tournPanel">
+      <h2>Tournament</h2>
+      <div class="pad">
+        <div id="tnSetup">
+          <input type="text" id="tnName" placeholder="Tournament name (optional)" style="width:100%;margin-bottom:8px">
+          <div class="tn-add"><input type="text" id="tnAdd" list="knownPlayers" placeholder="Add a player, then Enter" autocomplete="off"><button class="btn" id="tnAddBtn">Add</button></div>
+          <div id="tnChips" class="tn-chips"></div>
+          <div class="row" style="margin-top:8px;gap:8px;flex-wrap:wrap"><select id="tnFormat"><option value="rr">Round robin</option><option value="ko">Knockout</option></select>
+            <select id="tnBest"><option value="1">One game per match</option><option value="2">First to 2</option><option value="3">First to 3</option></select>
+            <label class="chk"><input type="checkbox" id="tnShuffle" checked> Shuffle draw</label></div>
+          <div class="row" style="margin-top:8px"><button class="btn pri" id="tnStart">Start tournament</button></div>
+          <div id="tnHist"></div>
+        </div>
+        <div id="tnBody"></div>
+      </div>
+    </section>
+
+    <section class="panel" data-sec="people">
       <h2>Stats</h2>
       <div class="pad"><div class="kv" id="stats"></div></div>
+    </section>
+
+    <section class="panel" data-sec="more">
+      <h2>Appearance</h2>
+      <div class="pad"><div class="theme-grid" id="themePick"></div></div>
+    </section>
+
+    <section class="panel" data-sec="more">
+      <h2>Simulator</h2>
+      <div class="pad"><p class="hint" style="margin-top:0">A virtual table with a bot player and a pretend camera. Good for trying the app without a table, and for testing it.</p>
+        <button class="btn" id="btnOpenSim">Open the simulator</button> <button class="btn" id="btnCloseSim" hidden>Back to the camera</button></div>
     </section>
 
     <section class="panel simonly" data-sec="more">

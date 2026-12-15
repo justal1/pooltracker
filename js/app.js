@@ -16,6 +16,9 @@ import { introWanted, playIntro } from './intro.js';
 import { makeUndistortMap, undistort, hwZoomRange, setHwZoom, findUltraWide, fitLensK } from './lens.js';
 import { straightEdges, makeCurveMap, coons, quadUV } from './curve.js';
 import { PRESETS } from './presets.js';
+import { initFun } from './fun.js';
+import * as TN from './tournament.js';
+import * as THEME from './themes.js';
 const SHOTS = new ShotStore();
 const PROF = new Profiles();
 
@@ -71,6 +74,7 @@ function setMode(m) {
   stopCamera();
   S.mode = m; S.paused = false;
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
+  $('tabSim').hidden = m !== 'sim'; $('btnOpenSim').hidden = m === 'sim'; $('btnCloseSim').hidden = m !== 'sim'; $('guideDemo').hidden = m === 'sim';
   if (m === 'sim') setupSim();
   else {
     S.sim = null; S.cam = null; makePipe(); topSize(); S.img = null;
@@ -350,7 +354,7 @@ function frameVideo(now) {
 function handle(out) {
   const now = performance.now();
   calAutoRefine(); if (S.cal && (S.calTick = (S.calTick || 0)) >= 0 && now - (S.calUi || 0) > 400) { S.calUi = now; calRollStatus(); }
-  for (const e of out.events || []) { if (e.type === 'shotStart') { S.shotT0 = now; S.shotT1 = null; } if (e.type === 'shotEnd') S.shotT1 = now; }
+  for (const e of out.events || []) { if (e.type === 'shotStart') { S.shotT0 = now; S.shotT1 = null; } if (e.type === 'shotEnd') S.shotT1 = now; if (e.type === 'pot' && S.fun) S.fun.pot(e); }
   if (out.results.length) S.clipCaption = out.results[out.results.length - 1].res.message;
   if (out.results.length) renderGame(true);
 }
@@ -476,12 +480,21 @@ function getPrediction(now) {
   const pipe = S.pipe, ai = pipe.aimInfo, cue = pipe.tracker.tracks[0];
   if (!$('chkAim').checked || !ai || cue.status !== 'active' || cue.missing > 0 || pipe.tracker.shot) { S.pred = null; return null; }
   const speed = +$('selPower').value;
+  // the aim angle is re-estimated from the picture every frame and twitches by a degree or two: follow it smoothly (a real re-aim, a jump of ~20 degrees that persists, is followed after half a second)
+  let sm = S.aimSm;
+  if (!sm || now - sm.t > 1500) sm = S.aimSm = { angle: ai.angle, t: now, jumpT: 0 };
+  else {
+    let d = ai.angle - sm.angle; d = Math.atan2(Math.sin(d), Math.cos(d));
+    if (Math.abs(d) > 0.35) { sm.jumpT = sm.jumpT || now; if (now - sm.jumpT > 500) { sm.angle = ai.angle; sm.jumpT = 0; } } else { sm.jumpT = 0; sm.angle += d * 0.15; }
+    sm.t = now;
+  }
+  const aimAng = sm.angle;
   const sig = pipe.tracker.tracks.map((t) => (t.status === 'active' ? `${(t.x * 500) | 0},${(t.y * 500) | 0}` : 'x')).join('|');
   const p = S.pred;
-  if (p && p.sig === sig && p.speed === speed && (angDiff(p.angle, ai.angle) < 0.003 || now - p.t < 150)) return p;
+  if (p && p.sig === sig && p.speed === speed && (angDiff(p.angle, aimAng) < 0.003 || now - p.t < 150)) return p;
   const { L, W } = tableDims();
-  const res = predictAim(L, W, pipe.tracker.tracks, ai.angle, speed);
-  S.pred = { angle: ai.angle, sig, speed, t: now, res, conf: ai.conf };
+  const res = predictAim(L, W, pipe.tracker.tracks, aimAng, speed);
+  S.pred = { angle: aimAng, sig, speed, t: now, res, conf: ai.conf };
   return S.pred;
 }
 
@@ -521,8 +534,9 @@ function drawCueStick(c, r) {
 
 function drawPrediction(c, pred, s, r) {
   const { main, lo, hi } = pred.res;
-  const line = (pts, style, w, dash) => { if (!pts || pts.length < 2) return; c.strokeStyle = style; c.lineWidth = w; c.setLineDash(dash || []); c.beginPath(); pts.forEach((p, i) => { const [x, y] = toTop(p[0], p[1]); i ? c.lineTo(x, y) : c.moveTo(x, y); }); c.stroke(); c.setLineDash([]); };
+  const line = (pts, style, w, dash) => { if (!pts || pts.length < 2) return; c.strokeStyle = style; c.lineWidth = w; c.setLineDash(dash || []); strokeSmooth(c, pts, 0.004); c.setLineDash([]); };
   c.save(); c.lineJoin = 'round'; c.lineCap = 'round';
+  const swath = (pts, style) => { c.save(); c.globalAlpha = 0.3; line(pts, style, 2 * r); c.restore(); };       // the path as wide as the ball: where its edges will run
   // uncertainty cone: the cue ball's path up to contact and the first object ball's path, at +/- the aim error
   for (const v of [lo, hi]) {
     if (v.paths[0]) line(v.paths[0].slice(0, v.firstT !== null ? Math.max(2, Math.round(v.firstT * 30) + 1) : 40), 'rgba(255,255,255,.22)', 2);
@@ -531,8 +545,8 @@ function drawPrediction(c, pred, s, r) {
   // other balls knocked about
   for (const id in main.paths) { if (+id === 0 || +id === main.firstContact) continue; line(main.paths[id], 'rgba(255,255,255,.45)', 2, [3, 5]); }
   // object ball and cue ball
-  if (main.firstContact !== null) line(main.paths[main.firstContact], ballCss(main.firstContact) === 'rgb(20,20,22)' ? '#888' : ballCss(main.firstContact), 4);
-  line(main.paths[0], 'rgba(255,255,255,.9)', 2.5, [9, 6]);
+  if (main.firstContact !== null) { const col = ballCss(main.firstContact) === 'rgb(20,20,22)' ? '#888' : ballCss(main.firstContact); swath(main.paths[main.firstContact], col); line(main.paths[main.firstContact], col, 2); }
+  swath(main.paths[0], '#ffffff'); line(main.paths[0], 'rgba(255,255,255,.9)', 2, [9, 6]);
   // where every ball that moves is predicted to stop
   for (const id in main.paths) {
     const pts = main.paths[id]; if (+id === 0 || pts.length < 3) continue;
@@ -630,15 +644,44 @@ function wireDrill() {
   drillMsg();
 }
 
+/** Smooth a ball's path for drawing. Detections wobble by a few millimetres, so the raw trail zigzags. Drop the wobble (Douglas-Peucker, a few mm),
+ *  keep real bounces and collisions as sharp corners (a turn of more than ~35 degrees), and round everything between them with quadratic curves. */
+function smoothPts(pts, eps = 0.006) {
+  const P = []; for (const p of pts) { const q = P[P.length - 1]; if (!q || Math.hypot(p[0] - q[0], p[1] - q[1]) > 0.002) P.push([p[0], p[1]]); }
+  if (P.length < 3) return P;
+  const keep = new Uint8Array(P.length); keep[0] = keep[P.length - 1] = 1;
+  const stack = [[0, P.length - 1]];
+  while (stack.length) {
+    const [a, b] = stack.pop(); let md = 0, mi = -1; const dx = P[b][0] - P[a][0], dy = P[b][1] - P[a][1], L = Math.hypot(dx, dy) || 1e-9;
+    for (let i = a + 1; i < b; i++) { const d = Math.abs((P[i][0] - P[a][0]) * dy - (P[i][1] - P[a][1]) * dx) / L; if (d > md) { md = d; mi = i; } }
+    if (md > eps && mi > 0) { keep[mi] = 1; stack.push([a, mi], [mi, b]); }
+  }
+  return P.filter((_, i) => keep[i]);
+}
+function strokeSmooth(c, pts, eps) {
+  const P = smoothPts(pts, eps); if (P.length < 2) return;
+  const Q = P.map((p) => toTop(p[0], p[1])); c.beginPath(); c.moveTo(Q[0][0], Q[0][1]);
+  const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+  for (let i = 1; i < Q.length - 1; i++) {
+    const a = Q[i - 1], b = Q[i], d = Q[i + 1], u = [b[0] - a[0], b[1] - a[1]], v = [d[0] - b[0], d[1] - b[1]], lu = Math.hypot(...u) || 1, lv = Math.hypot(...v) || 1;
+    const turn = Math.acos(Math.max(-1, Math.min(1, (u[0] * v[0] + u[1] * v[1]) / (lu * lv))));
+    if (turn > 0.6) c.lineTo(b[0], b[1]);                                   // a real bounce or collision: keep the corner
+    else { const m1 = mid(a, b), m2 = mid(b, d); c.lineTo(m1[0], m1[1]); c.quadraticCurveTo(b[0], b[1], m2[0], m2[1]); }
+  }
+  c.lineTo(Q[Q.length - 1][0], Q[Q.length - 1][1]); c.stroke();
+}
+
 function drawTop() {
   const { L, W } = tableDims(), s = scaleTop(), th = Math.round(W * s), c = tctx;
   const pipe = S.pipe, tr = pipe.tracker, r = BALL_R * s;
   c.clearRect(0, 0, top.width, top.height);
   // rails
-  c.fillStyle = '#4b2f1d'; c.beginPath(); c.roundRect(0, 0, top.width, top.height, 22); c.fill();
+  const TC = S.tc || (S.tc = THEME.apply(THEME.current(), false));
+  c.fillStyle = TC.rail; c.beginPath(); c.roundRect(0, 0, top.width, top.height, 22); c.fill();
   if (S.view === 'twin') {
     const g = c.createRadialGradient(top.width / 2, top.height / 2, 60, top.width / 2, top.height / 2, top.width * 0.6);
-    g.addColorStop(0, '#2b8a5f'); g.addColorStop(1, '#1b6443'); c.fillStyle = g; c.fillRect(MARGIN, MARGIN, TW, th);
+    const hu = (performance.now() / 40) % 360; if (S.fun && S.fun.party) { g.addColorStop(0, `hsl(${hu} 70% 38%)`); g.addColorStop(1, `hsl(${(hu + 70) % 360} 75% 26%)`); } else { g.addColorStop(0, TC.feltA); g.addColorStop(1, TC.feltB); }
+    c.fillStyle = g; c.fillRect(MARGIN, MARGIN, TW, th);
   } else if (S.view === 'cam' && pipe.calibrated) {
     const v = pipe.vision, wc = S.warpCanvas; if (wc.width !== v.ww || wc.height !== v.wh) { wc.width = v.ww; wc.height = v.wh; }
     wc.getContext('2d').putImageData(new ImageData(v.data, v.ww, v.wh), 0, 0); c.drawImage(wc, MARGIN, MARGIN, TW, th);
@@ -647,7 +690,7 @@ function drawTop() {
     const id = new ImageData(v.ww, v.wh), f = v.fg2;
     for (let i = 0; i < f.length; i++) { const o = i * 4; id.data[o] = f[i] ? 230 : 8; id.data[o + 1] = f[i] ? 240 : 14; id.data[o + 2] = f[i] ? 230 : 10; id.data[o + 3] = 255; }
     mc.getContext('2d').putImageData(id, 0, 0); c.drawImage(mc, MARGIN, MARGIN, TW, th);
-  } else { c.fillStyle = '#1b6443'; c.fillRect(MARGIN, MARGIN, TW, th); }
+  } else { c.fillStyle = TC.feltB; c.fillRect(MARGIN, MARGIN, TW, th); }
   // pockets
   c.fillStyle = '#050505';
   // same geometry as the camera render: corner cups sit just outside the corner, side cups are set back into the rail so they only bite ~4 cm in
@@ -667,11 +710,11 @@ function drawTop() {
   // trails stay while the shot is live, then fade out: after a long roll they otherwise pile up into a tangle
   const trailAge = tr.shot ? 0 : S.shotT1 ? (performance.now() - S.shotT1) / 1000 : 99, trailA = trailAge < 2.5 ? 1 : Math.max(0, 1 - (trailAge - 2.5) / 2.5);
   if (showTrails && trailA > 0) {
-    c.lineWidth = 3; c.lineJoin = 'round';
+    c.lineWidth = Math.max(3, 2 * r); c.lineJoin = 'round';       // a trail is as wide as the ball itself
     for (const id in tr.trails) {
       const pts = tr.trailFor(+id); if (pts.length < 2) continue;
-      c.strokeStyle = id === '0' ? 'rgba(255,255,255,.75)' : ballCss(+id); c.globalAlpha = 0.7 * trailA; c.beginPath();
-      pts.forEach((p, i) => { const [x, y] = toTop(p[0], p[1]); i ? c.lineTo(x, y) : c.moveTo(x, y); }); c.stroke(); c.globalAlpha = 1;
+      c.strokeStyle = S.fun && S.fun.party ? `hsl(${((+id) * 47 + performance.now() / 12) % 360} 95% 62%)` : id === '0' ? 'rgba(255,255,255,.75)' : ballCss(+id); c.globalAlpha = 0.42 * trailA; c.lineCap = 'round'; c.lineJoin = 'round';
+      strokeSmooth(c, pts); c.globalAlpha = 1;
     }
   }
   if (showDets) { c.strokeStyle = '#7dffb2'; c.lineWidth = 1.5; for (const d of pipe.lastDets) { const [x, y] = toTop(d.x, d.y); c.beginPath(); c.arc(x, y, r * 1.12, 0, 7); c.stroke(); } }
@@ -788,10 +831,42 @@ function kv(el, rows) { el.innerHTML = ''; for (const [k, v, cls] of rows) { con
 // Every shot and every game is logged against the names in the Game panel (see profiles.js for what is derived from it).
 function finishGame(winnerIdx, how) {
   const g = S.cg; S.cg = null; if (!g || !g.shots) return;
+  if (S.fun && winnerIdx != null && g.names[winnerIdx]) S.fun.win(g.names[winnerIdx]);
+  if (winnerIdx != null && g.names[winnerIdx] && S.tourn) tournResult(g.names[0], g.names[1], g.names[winnerIdx], { pots: Object.fromEntries(Object.entries(g.per || {}).map(([n, v]) => [n, v.pots])), fouls: Object.fromEntries(Object.entries(g.per || {}).map(([n, v]) => [n, v.fouls])) });
   earned(PROF.recordGame({ id: g.id, t: g.t0, dur: Math.round((Date.now() - g.t0) / 1000), table: g.table, names: g.names, winner: winnerIdx == null ? null : g.names[winnerIdx], how: how || '', shots: g.shots, per: g.per }));
   S.profDirty = true;
 }
-function earned(list) { if (list && list.length) { const b = list[list.length - 1]; flash(`Badge earned · ${b.name}: ${b.title}${list.length > 1 ? ` (+${list.length - 1} more)` : ''}`); } }
+function tournResult(a, b, winner, extra) {
+  const t = S.tourn; if (!t || !TN.record(t, a, b, winner, extra)) return false;
+  TN.save(t); if (t.done) { TN.archive(t); TN.save(t); if (S.fun) S.fun.win(t.champion); flash(`${t.champion} wins ${t.name}!`); } else { flash('Result added to the tournament.'); loadNextFixture(false); }
+  renderTourn(); return true;
+}
+/** Put the next pair's names into the game panel. */
+function loadNextFixture(announce = true) {
+  const f = TN.nextFixture(S.tourn); if (!f) return;
+  $('nm0').value = f.a; $('nm1').value = f.b; for (const i of [0, 1]) S.pipe.game.players[i].name = $('nm' + i).value; renderGame();
+  if (announce) flash(`${f.a} vs ${f.b}: ready. Press Start / re-rack.`);
+}
+function renderTourn() {
+  const t = S.tourn, d = S.tnDraft || (S.tnDraft = []); $('tnSetup').style.display = t ? 'none' : ''; const b = $('tnBody'), strip = $('tnStrip'), nx = t && TN.nextFixture(t);
+  strip.hidden = !nx; if (nx) { strip.innerHTML = `<span>🏆 <b>${nx.a}</b> vs <b>${nx.b}</b> <span class="dim">· ${t.name}</span></span><button class="btn sm" id="tnStripGo">Set up</button>`; $('tnStripGo').onclick = () => loadNextFixture(); }
+  if (!t) {
+    b.innerHTML = '';
+    $('tnChips').innerHTML = d.map((n, i) => `<span class="tn-chip">${n.replace(/</g, '&lt;')}<button data-rm="${i}" aria-label="Remove ${n.replace(/"/g, '')}">×</button></span>`).join('') + (d.length ? `<button class="lnk" id="tnClear">clear</button>` : '');
+    $('tnChips').querySelectorAll('[data-rm]').forEach((el) => { el.onclick = () => { d.splice(+el.dataset.rm, 1); renderTourn(); }; });
+    const cl = $('tnClear'); if (cl) cl.onclick = () => { d.length = 0; renderTourn(); };
+    $('tnStart').disabled = d.length < 2; $('tnStart').textContent = d.length < 2 ? 'Add at least 2 players' : `Start tournament (${d.length} players)`;
+    $('tnHist').innerHTML = TN.historyView();
+    return;
+  }
+  b.innerHTML = TN.view(t) + `<div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap"><button class="btn sm" id="tnUndo" ${t.results.length ? '' : 'disabled'}>Undo last result</button><button class="btn sm" id="tnCopy">Copy results</button><button class="btn sm" id="tnEnd">${t.done ? 'Close' : 'End tournament'}</button></div>`;
+  const pl = $('tnPlay'); if (pl) pl.onclick = () => loadNextFixture();
+  b.querySelectorAll('[data-win]').forEach((el) => { el.onclick = () => { const [a, c, w] = el.dataset.win.split('|'); tournResult(a, c, w === 'a' ? a : c, {}); }; });
+  $('tnUndo').onclick = () => { S.tourn = TN.undo(t); TN.save(S.tourn); renderTourn(); flash('Last result undone.'); };
+  $('tnCopy').onclick = () => { const txt = TN.summary(t); (navigator.clipboard ? navigator.clipboard.writeText(txt) : Promise.reject()).then(() => flash('Results copied.'), () => { prompt('Copy the results:', txt); }); };
+  $('tnEnd').onclick = () => { if (t.done || confirm('End this tournament and clear its results?')) { if (t.done) TN.archive(t); S.tourn = null; TN.save(null); renderTourn(); } };
+}
+function earned(list) { if (list && list.length && S.fun) S.fun.achieve(list); if (list && list.length) { const b = list[list.length - 1]; flash(`Badge earned · ${b.name}: ${b.title}${list.length > 1 ? ` (+${list.length - 1} more)` : ''}`); } }
 function showProfiles() {
   renderProfileView($('profBody'), PROF, S.profSel);
   const el = $('shotAn'); if (!el) return;
@@ -1147,15 +1222,17 @@ function wireNav() {
   document.querySelectorAll('#botnav button').forEach((b) => b.addEventListener('click', () => setSection(b.dataset.sec)));
   document.querySelectorAll('#mvSeg button').forEach((b) => b.addEventListener('click', () => { S.viewAuto = true; setView(b.dataset.v); }));
   $('guideBtn').onclick = () => { if (S.guideAct) S.guideAct(); setTimeout(renderGuide, 250); };
-  $('strip').onclick = () => setSection('game');
+  $('strip').onclick = () => setSection('play');
   $('stripRack').onclick = (e) => { e.stopPropagation(); $('btnStart').click(); };
-  { const qp = new URLSearchParams(location.search); setSection(['play', 'game', 'table', 'people', 'more'].includes(qp.get('sec')) ? qp.get('sec') : 'play'); setView(qp.get('view') === 'top' ? 'top' : 'cam'); }
+  { const qp = new URLSearchParams(location.search); setSection(['play', 'setup', 'people', 'more'].includes(qp.get('sec')) ? qp.get('sec') : 'play'); setView(qp.get('view') === 'top' ? 'top' : 'cam'); }
   setInterval(renderGuide, 400); renderGuide();
 }
 
 function wire() {
   wireNav(); wireBug(); wireCal(); wireProfiles(); wireMoved(); wireDrill(); wireClips();
   document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
+  const openSim = () => { setMode('sim'); setSection('play'); };
+  $('guideDemo').onclick = openSim; $('btnOpenSim').onclick = openSim; $('btnCloseSim').onclick = () => { setMode('camera'); setSection('play'); };
   document.querySelectorAll('#viewSeg button').forEach((b) => b.addEventListener('click', () => { S.view = b.dataset.v; document.querySelectorAll('#viewSeg button').forEach((x) => x.classList.toggle('on', x === b)); }));
   $('btnAuto').onclick = () => autoDetect(true);
   $('btnStart').onclick = () => { if (S.mode === 'sim') { S.sim.newGame(); S.simT = 0; S.img = S.cam.render(); S.pipe = new Pipeline(S.table, { vision: { warpW: S.quality, cushion: 0.05 } }); S.pipe.calibrate(S.img); S.pipe.start(S.img, 0); S.pipe.game.players[0].name = $('nm0').value; S.pipe.game.players[1].name = $('nm1').value; } else startTracking(); };
@@ -1176,6 +1253,20 @@ function wire() {
   $('raw').parentElement.addEventListener('click', () => { if (S.mode === 'camera' && !S.stream) startCamera(); else if (S.mode === 'video' && !S.videoLoaded) $('fileVid').click(); });   // tapping the empty view starts the camera / opens the file picker
   $('selCam').onchange = startCamera;
   wireLens();
+  THEME.picker($('themePick'), (id) => { S.tc = THEME.apply(id); });
+  S.tourn = TN.load(); renderTourn();
+  const addName = () => { const v = $('tnAdd').value.trim(); if (v && !S.tnDraft.some((n) => n.toLowerCase() === v.toLowerCase())) S.tnDraft.push(v); $('tnAdd').value = ''; renderTourn(); $('tnAdd').focus(); };
+  $('tnAddBtn').onclick = addName; $('tnAdd').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addName(); } };
+  $('tnStart').onclick = () => { if ($('tnAdd').value.trim()) addName(); const t = TN.create($('tnName').value.trim(), S.tnDraft, $('tnFormat').value, +$('tnBest').value, $('tnShuffle').checked); if (!t) return flash('Add at least two different names.'); S.tourn = t; S.tnDraft = []; TN.save(t); renderTourn(); loadNextFixture(); };
+  S.fun = initFun({
+    pocketPos: (k) => { const { L, W } = tableDims(), pk = [[0, 0], [L / 2, 0], [L, 0], [0, W], [L / 2, W], [L, W]][k]; if (!pk) return null; const [px, py] = toTop(pk[0], pk[1]), b = top.getBoundingClientRect(); return { x: b.left + px * b.width / top.width, y: b.top + py * b.height / top.height }; },
+    ballColor: (id) => ballCss(+id), uk: () => BALLSET.name === 'uk',
+  });
+  try { const f = JSON.parse(localStorage.getItem('pb.fun') || '{}'); $('chkParty').checked = !!f.party; $('chkSound').checked = !!f.sound; S.fun.setParty(!!f.party); } catch (e) { /* ignore */ }
+  const saveFun = () => { try { localStorage.setItem('pb.fun', JSON.stringify({ party: $('chkParty').checked, sound: $('chkSound').checked })); } catch (e) { /* ignore */ } };
+  $('chkParty').onchange = () => { S.fun.setParty($('chkParty').checked); saveFun(); };
+  $('chkSound').onchange = () => { S.fun.setSound($('chkSound').checked); saveFun(); };
+  $('btnFun').onclick = () => S.fun.preview();
   $('logo').onclick = () => playIntro();
   $('btnFlip').onclick = () => { S.flip = !S.flip; S.img = null; };
   $('fileVid').onchange = (e) => loadVideo(e.target.files[0]);
@@ -1238,7 +1329,7 @@ setupSim();
   // the camera page is the front door; ?mode=sim (or any of the simulator test hooks) keeps the simulator
   const q = new URLSearchParams(location.search), m = q.get('mode'), hooks = ['ff', 'nudge', 'profiles', 'cliptest', 'drill', 'hold'].some((k) => q.has(k));
   if (m === 'camera' || m === 'video') setMode(m); else if (!m && !hooks) setMode('camera');
-  else document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.mode === 'sim'));   // staying on the simulator: highlight its tab
+  else { document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.mode === 'sim')); $('tabSim').hidden = false; $('btnOpenSim').hidden = true; $('btnCloseSim').hidden = false; $('guideDemo').hidden = true; }   // staying on the simulator: show and highlight its tab
 }
 if ('serviceWorker' in navigator && location.protocol.startsWith('http') && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') navigator.serviceWorker.register('sw.js').catch(() => {});
 window.__pool = S; // for debugging and tests
